@@ -16,6 +16,16 @@ pub const ATYP_V4: u8 = 0x01;
 pub const ATYP_DOMAIN: u8 = 0x03;
 pub const ATYP_V6: u8 = 0x04;
 
+/// Encode greeting offering a SINGLE unambiguous auth method for 0-RTT pipelining:
+/// `[0x05, 0x01, 0x02]` when credentials are configured, or `[0x05, 0x01, 0x00]` otherwise.
+#[inline]
+pub fn encode_greeting_strict(use_auth: bool, out: &mut [u8]) -> usize {
+    out[0] = VER;
+    out[1] = 1;
+    out[2] = if use_auth { AUTH_USERPASS } else { AUTH_NONE };
+    3
+}
+
 /// Encode greeting `[0x05, 0x01, method]` into `out`, returning bytes written.
 #[inline]
 pub fn encode_greeting(has_auth: bool, out: &mut [u8]) -> usize {

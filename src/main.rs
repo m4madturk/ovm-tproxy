@@ -6,6 +6,7 @@
 //!   ovm-tproxy version
 
 mod config;
+mod dns_mux;
 mod json;
 mod metrics;
 mod pipe_pool;
@@ -35,9 +36,9 @@ extern "C" fn handle_term_signal(_sig: i32) {
 
 fn print_usage() {
     eprintln!(
-        "ovm-tproxy 0.5.0 — Thread-per-Core Zero-Copy splice(2) TPROXY->SOCKS5 Engine\n\
+        "ovm-tproxy 0.6.0 — Zero-RTT Hybrid Thread-per-Core Rust TPROXY->SOCKS5 Engine\n\
          Usage:\n\
-           ovm-tproxy run -c <config.json> [--workers N] [--mode splice|copy] [--metrics 127.0.0.1:9090]\n\
+           ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--metrics 127.0.0.1:9090]\n\
            ovm-tproxy check -c <config.json>\n\
            ovm-tproxy selftest -c <config.json>\n\
            ovm-tproxy version"
@@ -51,6 +52,9 @@ fn main() {
     let mut workers_override: Option<usize> = None;
     let mut metrics_override: Option<String> = None;
     let mut relay_mode_override: Option<RelayMode> = None;
+    let mut disable_pipeline = false;
+    let mut disable_dns_cache = false;
+    let mut disable_dns_mux = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -83,15 +87,19 @@ fn main() {
                 i += 1;
                 if let Some(m) = args.get(i) {
                     relay_mode_override = match m.as_str() {
+                        "auto" => Some(RelayMode::Auto),
                         "splice" => Some(RelayMode::Splice),
                         "copy" => Some(RelayMode::Copy),
                         other => {
-                            eprintln!("invalid --mode '{}' (use splice or copy)", other);
+                            eprintln!("invalid --mode '{}' (use auto, splice, or copy)", other);
                             process::exit(2);
                         }
                     };
                 }
             }
+            "--no-pipeline" => disable_pipeline = true,
+            "--no-dns-cache" => disable_dns_cache = true,
+            "--no-dns-mux" => disable_dns_mux = true,
             "--metrics" => {
                 i += 1;
                 if let Some(m) = args.get(i) {
@@ -112,7 +120,7 @@ fn main() {
     }
 
     if mode == "version" {
-        println!("ovm-tproxy 0.5.0 (thread-per-core pinned EPOLLET + linux splice(2) zero-copy + shared UDP reply cache + smart half-close/DNS sweep)");
+        println!("ovm-tproxy 0.6.0 (adaptive L1-copy->splice(2) + 0-RTT pipelined SOCKS5 + zero-alloc TTL DNS cache & persistent UDP ASSOCIATE mux)");
         return;
     }
 
@@ -129,6 +137,15 @@ fn main() {
     }
     if let Some(rm) = relay_mode_override {
         cfg.relay_mode = rm;
+    }
+    if disable_pipeline {
+        cfg.socks5_pipeline = false;
+    }
+    if disable_dns_cache {
+        cfg.dns_cache = false;
+    }
+    if disable_dns_mux {
+        cfg.dns_mux = false;
     }
     if let Some(m) = metrics_override {
         cfg.metrics_addr = if m == "off" || m == "none" {
@@ -195,10 +212,13 @@ fn main() {
     }
 
     eprintln!(
-        "[ovm-tproxy] starting 0.5.0 | listen={} | workers={} | mode={:?} | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
+        "[ovm-tproxy] starting 0.6.0 | listen={} | workers={} | mode={:?} | pipeline={} | dns_mux={}(cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
         cfg.listen_addr,
         cfg.workers,
         cfg.relay_mode,
+        cfg.socks5_pipeline,
+        cfg.dns_mux,
+        cfg.dns_cache,
         cfg.upstream
             .as_ref()
             .map(|u| format!("socks5://{}", u.addr))

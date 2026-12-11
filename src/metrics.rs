@@ -65,6 +65,12 @@ pub struct Metrics {
     pub direct_conns: PaddedU64,
     pub tcp_half_closed_swept: PaddedU64,
     pub udp_dns_swept: PaddedU64,
+    pub dns_cache_hits: PaddedU64,
+    pub dns_cache_misses: PaddedU64,
+    pub dns_mux_queries: PaddedU64,
+    pub tcp_pipelined: PaddedU64,
+    pub tcp_early_bytes: PaddedU64,
+    pub tcp_promoted_splice: PaddedU64,
 }
 
 impl Metrics {
@@ -88,6 +94,12 @@ impl Metrics {
             direct_conns: PaddedU64::new(),
             tcp_half_closed_swept: PaddedU64::new(),
             udp_dns_swept: PaddedU64::new(),
+            dns_cache_hits: PaddedU64::new(),
+            dns_cache_misses: PaddedU64::new(),
+            dns_mux_queries: PaddedU64::new(),
+            tcp_pipelined: PaddedU64::new(),
+            tcp_early_bytes: PaddedU64::new(),
+            tcp_promoted_splice: PaddedU64::new(),
         })
     }
 
@@ -101,12 +113,21 @@ impl Metrics {
         } else {
             100.0
         };
+        let dhits = self.dns_cache_hits.load();
+        let dmisses = self.dns_cache_misses.load();
+        let dns_hit_pct = if dhits + dmisses > 0 {
+            (dhits as f64) * 100.0 / ((dhits + dmisses) as f64)
+        } else {
+            0.0
+        };
         format!(
             concat!(
-                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"0.5.0\",",
+                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"0.6.0\",",
                 "\"workers\":{},\"uptime_sec\":{},",
                 "\"tcp_active\":{},\"tcp_total\":{},\"tcp_half_closed_swept\":{},",
+                "\"tcp_pipelined\":{},\"tcp_early_bytes\":{},\"tcp_promoted_splice\":{},",
                 "\"udp_active\":{},\"udp_total\":{},\"udp_dns_swept\":{},\"quic_dropped\":{},",
+                "\"dns_cache_hits\":{},\"dns_cache_misses\":{},\"dns_cache_hit_pct\":{:.2},\"dns_mux_queries\":{},",
                 "\"direct_conns\":{},\"socks_errors\":{},",
                 "\"bytes_c2u\":{},\"bytes_u2c\":{},",
                 "\"spliced_bytes\":{},\"copied_bytes\":{},\"zero_copy_pct\":{:.2},",
@@ -118,10 +139,17 @@ impl Metrics {
             self.tcp_active.load().max(0),
             self.tcp_total.load(),
             self.tcp_half_closed_swept.load(),
+            self.tcp_pipelined.load(),
+            self.tcp_early_bytes.load(),
+            self.tcp_promoted_splice.load(),
             self.udp_active.load().max(0),
             self.udp_total.load(),
             self.udp_dns_swept.load(),
             self.quic_dropped.load(),
+            dhits,
+            dmisses,
+            dns_hit_pct,
+            self.dns_mux_queries.load(),
             self.direct_conns.load(),
             self.socks_errors.load(),
             self.bytes_c2u.load(),

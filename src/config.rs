@@ -16,6 +16,7 @@ pub struct Socks5Upstream {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayMode {
+    Auto,
     Splice,
     Copy,
 }
@@ -35,6 +36,9 @@ pub struct EngineConfig {
     pub pipe_size: usize,
     pub udp_buf_size: usize,
     pub relay_mode: RelayMode,
+    pub socks5_pipeline: bool,
+    pub dns_mux: bool,
+    pub dns_cache: bool,
 }
 
 impl EngineConfig {
@@ -183,7 +187,10 @@ impl EngineConfig {
             workers: cpus,
             pipe_size: 256 * 1024,
             udp_buf_size: 2 * 1024 * 1024,
-            relay_mode: RelayMode::Splice,
+            relay_mode: RelayMode::Auto,
+            socks5_pipeline: true,
+            dns_mux: true,
+            dns_cache: true,
         })
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{self, EngineConfig};
+use crate::dns_mux::DnsMux;
 use crate::metrics::Metrics;
 use crate::pipe_pool::PipePool;
 use crate::sys::{self, EpollEvent, EPOLLET, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
@@ -19,6 +20,8 @@ const KIND_TCP_CLIENT: u8 = 2;
 const KIND_TCP_UPSTREAM: u8 = 3;
 const KIND_UDP_CTRL: u8 = 4;
 const KIND_UDP_RELAY: u8 = 5;
+const KIND_DNS_MUX_CTRL: u8 = 6;
+const KIND_DNS_MUX_RELAY: u8 = 7;
 
 const TCP_ET_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
@@ -133,6 +136,10 @@ pub fn run_worker(
     let mut udp_slab: GenSlab<UdpSession> = GenSlab::with_capacity(256);
     let mut udp_by_client: HashMap<SocketAddr, (u32, u32)> = HashMap::with_capacity(256);
     let mut udp_reply_cache = UdpReplyCache::new(256);
+    let mut dns_mux = DnsMux::new(
+        make_token(KIND_DNS_MUX_CTRL, 0, 0),
+        make_token(KIND_DNS_MUX_RELAY, 0, 0),
+    );
     let mut resched_q: VecDeque<(u32, u32)> = VecDeque::with_capacity(128);
 
     let mut pipe_pool = PipePool::new(64, cfg.pipe_size);
@@ -214,6 +221,29 @@ pub fn run_worker(
                                     metrics.quic_dropped.inc(1);
                                     continue;
                                 }
+                                // Fast-path public DNS (UDP:53) through worker TTL cache + persistent UDP ASSOCIATE mux!
+                                if cfg.dns_mux && orig_dst.port() == 53 {
+                                    let is_direct = cfg.upstream.is_none()
+                                        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
+                                    if !is_direct {
+                                        if let Some(up) = cfg.upstream.as_ref() {
+                                            if dns_mux.handle_query(
+                                                epfd,
+                                                client_addr,
+                                                orig_dst,
+                                                &scratch[..len],
+                                                up,
+                                                cfg.dns_cache,
+                                                &mut udp_reply_cache,
+                                                &mut udp_pkt_buf,
+                                                &metrics,
+                                                now_sec,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                                 handle_udp_packet(
                                     epfd,
                                     client_addr,
@@ -240,6 +270,7 @@ pub fn run_worker(
                             ev_flags,
                             cfg.upstream.as_ref(),
                             cfg.relay_mode,
+                            cfg.socks5_pipeline,
                             &mut pipe_pool,
                             &mut scratch,
                             &metrics,
@@ -286,6 +317,14 @@ pub fn run_worker(
                         close_udp_slot(slot, epoch, &mut udp_slab, &mut udp_by_client, &metrics);
                     }
                 }
+                KIND_DNS_MUX_CTRL => {
+                    if let Some(up) = cfg.upstream.as_ref() {
+                        dns_mux.on_ctrl_event(epfd, ev_flags, up, &mut scratch, &metrics);
+                    }
+                }
+                KIND_DNS_MUX_RELAY => {
+                    dns_mux.on_relay_readable(&mut udp_reply_cache, &mut scratch, &metrics, now_sec);
+                }
                 _ => {}
             }
         }
@@ -302,6 +341,7 @@ pub fn run_worker(
                 &mut pipe_pool,
                 &metrics,
             );
+            dns_mux.sweep(now_sec);
         }
     }
 
@@ -360,6 +400,7 @@ fn handle_new_tcp(
         orig_dst,
         direct,
         connected_now,
+        cfg.relay_mode,
         now_sec,
     );
 
@@ -381,7 +422,14 @@ fn handle_new_tcp(
         metrics.direct_conns.inc(1);
     }
 
-    match conn.kickstart(cfg.upstream.as_ref(), cfg.relay_mode, pipe_pool, scratch, metrics) {
+    match conn.kickstart(
+        cfg.upstream.as_ref(),
+        cfg.relay_mode,
+        cfg.socks5_pipeline,
+        pipe_pool,
+        scratch,
+        metrics,
+    ) {
         Step::Keep => tcp_slab.put(slot, conn),
         Step::Reschedule => {
             tcp_slab.put(slot, conn);

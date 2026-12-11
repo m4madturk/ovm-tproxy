@@ -22,6 +22,9 @@ use crate::sys::{
 
 const FAIRNESS_BUDGET: usize = 512 * 1024;
 const SPLICE_CHUNK: usize = 256 * 1024;
+const EARLY_DATA_MAX: usize = 4096;
+const AUTO_SPLICE_CHUNK_THRESHOLD: usize = 16 * 1024;
+const AUTO_SPLICE_STREAM_THRESHOLD: u32 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -33,6 +36,11 @@ pub enum Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
     ConnectingUpstream,
+    // 0-RTT pipelined SOCKS5 (+ optional client early-data piggyback)
+    PipelinedWrite,
+    PipelinedMethodRead,
+    PipelinedAuthRead,
+    // Sequential RFC 1928/1929 fallback (--no-pipeline)
     SocksGreetingWrite,
     SocksGreetingRead,
     SocksAuthWrite,
@@ -48,18 +56,22 @@ pub struct HalfDir {
     // Small fallback/copy-mode overflow buffer (allocated ONLY when EAGAIN hits in Copy mode)
     pub copy_buf: Vec<u8>,
     pub copy_pos: usize,
+    pub copy_stream_bytes: u32,
+    pub use_splice: bool,
     pub eof_in: bool,
     pub shut_out: bool,
 }
 
 impl HalfDir {
     #[inline]
-    pub fn new() -> Self {
+    pub fn new(start_splice: bool) -> Self {
         Self {
             pipe: None,
             buffered: 0,
             copy_buf: Vec::new(),
             copy_pos: 0,
+            copy_stream_bytes: 0,
+            use_splice: start_splice,
             eof_in: false,
             shut_out: false,
         }
@@ -113,8 +125,10 @@ impl TcpConn {
         orig_dst: SocketAddr,
         direct: bool,
         connected_immediately: bool,
+        relay_mode: RelayMode,
         now_sec: u64,
     ) -> Self {
+        let start_splice = relay_mode == RelayMode::Splice;
         Self {
             client_fd,
             upstream_fd,
@@ -124,7 +138,7 @@ impl TcpConn {
                 if direct {
                     TcpState::Relaying
                 } else {
-                    TcpState::SocksGreetingWrite
+                    TcpState::ConnectingUpstream
                 }
             } else {
                 TcpState::ConnectingUpstream
@@ -133,8 +147,8 @@ impl TcpConn {
             c_write: true,
             u_read: connected_immediately,
             u_write: connected_immediately,
-            c2u: HalfDir::new(),
-            u2c: HalfDir::new(),
+            c2u: HalfDir::new(start_splice),
+            u2c: HalfDir::new(start_splice),
             last_activity_sec: now_sec,
             hs_buf: [0u8; 520],
             hs_pos: 0,
@@ -142,20 +156,19 @@ impl TcpConn {
         }
     }
 
-    /// Kickstart SOCKS5 greeting immediately if `connect()` completed synchronously.
+    /// Kickstart SOCKS5 handshake immediately if `connect()` completed synchronously.
+    #[allow(clippy::too_many_arguments)]
     pub fn kickstart(
         &mut self,
         upstream_cfg: Option<&Socks5Upstream>,
         relay_mode: RelayMode,
+        pipeline: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
     ) -> Step {
-        if self.state == TcpState::SocksGreetingWrite {
-            let has_auth = upstream_cfg.and_then(|u| u.username.as_ref()).is_some();
-            self.hs_len = socks5::encode_greeting(has_auth, &mut self.hs_buf);
-            self.hs_pos = 0;
-            if !self.advance_handshake(upstream_cfg, metrics) {
+        if self.state == TcpState::ConnectingUpstream && self.u_write {
+            if !self.advance_handshake(upstream_cfg, pipeline, scratch, metrics) {
                 return Step::Close;
             }
         }
@@ -173,6 +186,7 @@ impl TcpConn {
         events: u32,
         upstream_cfg: Option<&Socks5Upstream>,
         relay_mode: RelayMode,
+        pipeline: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
@@ -211,13 +225,15 @@ impl TcpConn {
         }
 
         if self.state != TcpState::Relaying {
-            if !self.advance_handshake(upstream_cfg, metrics) {
+            if !self.advance_handshake(upstream_cfg, pipeline, scratch, metrics) {
                 return Step::Close;
             }
             if self.state != TcpState::Relaying {
                 return Step::Keep;
             }
-            self.c_read = true;
+            if !self.c2u.eof_in {
+                self.c_read = true;
+            }
             self.c_write = true;
             self.u_read = true;
             self.u_write = true;
@@ -251,11 +267,23 @@ impl TcpConn {
         metrics: &Metrics,
     ) -> Step {
         let mut need_resched = false;
+        let auto_promote = relay_mode == RelayMode::Auto;
+
+        // Propagate any early EOF observed during 0-RTT early-data read once handshake succeeded
+        if self.c2u.eof_in && !self.c2u.has_pending() && !self.c2u.shut_out {
+            sys::shutdown_wr(self.upstream_fd);
+            self.c2u.shut_out = true;
+        }
 
         // Direction 1: client -> upstream
         if self.u_write && (self.c2u.has_pending() || (self.c_read && !self.c2u.eof_in)) {
-            let res = match relay_mode {
-                RelayMode::Splice => pump_direction(
+            let use_splice = match relay_mode {
+                RelayMode::Splice => true,
+                RelayMode::Copy => false,
+                RelayMode::Auto => self.c2u.use_splice,
+            };
+            let res = if use_splice {
+                pump_direction(
                     self.client_fd,
                     self.upstream_fd,
                     &mut self.c2u,
@@ -265,17 +293,19 @@ impl TcpConn {
                     pool,
                     scratch,
                     metrics,
-                ),
-                RelayMode::Copy => pump_copy_direct(
+                )
+            } else {
+                pump_copy_direct(
                     self.client_fd,
                     self.upstream_fd,
                     &mut self.c2u,
                     &mut self.c_read,
                     &mut self.u_write,
                     true,
+                    auto_promote,
                     scratch,
                     metrics,
-                ),
+                )
             };
             match res {
                 PumpResult::Ok => {}
@@ -286,8 +316,13 @@ impl TcpConn {
 
         // Direction 2: upstream -> client
         if self.c_write && (self.u2c.has_pending() || (self.u_read && !self.u2c.eof_in)) {
-            let res = match relay_mode {
-                RelayMode::Splice => pump_direction(
+            let use_splice = match relay_mode {
+                RelayMode::Splice => true,
+                RelayMode::Copy => false,
+                RelayMode::Auto => self.u2c.use_splice,
+            };
+            let res = if use_splice {
+                pump_direction(
                     self.upstream_fd,
                     self.client_fd,
                     &mut self.u2c,
@@ -297,17 +332,19 @@ impl TcpConn {
                     pool,
                     scratch,
                     metrics,
-                ),
-                RelayMode::Copy => pump_copy_direct(
+                )
+            } else {
+                pump_copy_direct(
                     self.upstream_fd,
                     self.client_fd,
                     &mut self.u2c,
                     &mut self.u_read,
                     &mut self.c_write,
                     false,
+                    auto_promote,
                     scratch,
                     metrics,
-                ),
+                )
             };
             match res {
                 PumpResult::Ok => {}
@@ -325,7 +362,13 @@ impl TcpConn {
         }
     }
 
-    fn advance_handshake(&mut self, upstream_cfg: Option<&Socks5Upstream>, metrics: &Metrics) -> bool {
+    fn advance_handshake(
+        &mut self,
+        upstream_cfg: Option<&Socks5Upstream>,
+        pipeline: bool,
+        scratch: &mut [u8],
+        metrics: &Metrics,
+    ) -> bool {
         loop {
             match self.state {
                 TcpState::ConnectingUpstream => {
@@ -342,9 +385,73 @@ impl TcpConn {
                         return true;
                     }
                     let has_auth = upstream_cfg.and_then(|u| u.username.as_ref()).is_some();
+                    if pipeline {
+                        if !self.begin_pipelined_write(upstream_cfg, has_auth, scratch, metrics) {
+                            return false;
+                        }
+                        if self.state == TcpState::PipelinedWrite {
+                            return true;
+                        }
+                        continue;
+                    }
                     self.hs_len = socks5::encode_greeting(has_auth, &mut self.hs_buf);
                     self.hs_pos = 0;
                     self.state = TcpState::SocksGreetingWrite;
+                }
+                TcpState::PipelinedWrite => {
+                    if !self.flush_pipeline_tail(metrics) {
+                        return false;
+                    }
+                    if self.c2u.copy_pos < self.c2u.copy_buf.len() {
+                        return true;
+                    }
+                    self.c2u.copy_buf.clear();
+                    self.c2u.copy_pos = 0;
+                    self.hs_pos = 0;
+                    self.hs_len = 2;
+                    self.u_read = true;
+                    self.state = TcpState::PipelinedMethodRead;
+                }
+                TcpState::PipelinedMethodRead => {
+                    if !self.fill_hs_read(metrics) {
+                        return false;
+                    }
+                    if self.hs_pos < 2 {
+                        return true;
+                    }
+                    let has_auth = upstream_cfg.and_then(|u| u.username.as_ref()).is_some();
+                    let expected = if has_auth {
+                        socks5::AUTH_USERPASS
+                    } else {
+                        socks5::AUTH_NONE
+                    };
+                    if self.hs_buf[0] != socks5::VER || self.hs_buf[1] != expected {
+                        metrics.socks_errors.inc(1);
+                        return false;
+                    }
+                    self.hs_pos = 0;
+                    if has_auth {
+                        self.hs_len = 2;
+                        self.state = TcpState::PipelinedAuthRead;
+                    } else {
+                        self.hs_len = 4;
+                        self.state = TcpState::SocksConnectRead;
+                    }
+                }
+                TcpState::PipelinedAuthRead => {
+                    if !self.fill_hs_read(metrics) {
+                        return false;
+                    }
+                    if self.hs_pos < 2 {
+                        return true;
+                    }
+                    if self.hs_buf[1] != 0x00 {
+                        metrics.socks_errors.inc(1);
+                        return false;
+                    }
+                    self.hs_pos = 0;
+                    self.hs_len = 4;
+                    self.state = TcpState::SocksConnectRead;
                 }
                 TcpState::SocksGreetingWrite => {
                     if !self.flush_hs_write(metrics) {
@@ -477,6 +584,111 @@ impl TcpConn {
                 TcpState::Relaying => return true,
             }
         }
+    }
+
+    /// Build and blast 0-RTT pipelined `[Greeting | (UserPass) | CONNECT | early client data]`
+    /// in ONE single non-blocking `send()` call using worker's L1-hot `scratch` buffer.
+    fn begin_pipelined_write(
+        &mut self,
+        upstream_cfg: Option<&Socks5Upstream>,
+        has_auth: bool,
+        scratch: &mut [u8],
+        metrics: &Metrics,
+    ) -> bool {
+        let mut off = socks5::encode_greeting_strict(has_auth, scratch);
+        if has_auth {
+            let Some(up) = upstream_cfg else {
+                metrics.socks_errors.inc(1);
+                return false;
+            };
+            let user = up.username.as_deref().unwrap_or("");
+            let pass = up.password.as_deref().unwrap_or("");
+            match socks5::encode_userpass(user, pass, &mut scratch[off..]) {
+                Ok(n) => off += n,
+                Err(_) => {
+                    metrics.socks_errors.inc(1);
+                    return false;
+                }
+            }
+        }
+        off += socks5::encode_request(socks5::CMD_CONNECT, self.orig_dst, &mut scratch[off..]);
+
+        // Piggyback already-buffered client early data (e.g. TLS ClientHello / HTTP GET)
+        // without blocking server-speaks-first protocols (SSH/SMTP -> EAGAIN => 0 bytes).
+        if self.c_read && !self.c2u.eof_in {
+            let max_end = (off + EARLY_DATA_MAX).min(scratch.len());
+            match sys::recv_nonblock(self.client_fd, &mut scratch[off..max_end]) {
+                Ok(0) => {
+                    self.c2u.eof_in = true;
+                    self.c_read = false;
+                }
+                Ok(n) => {
+                    off += n;
+                    self.c2u.copy_stream_bytes = self.c2u.copy_stream_bytes.saturating_add(n as u32);
+                    metrics.tcp_early_bytes.inc(n as u64);
+                    record_bytes(true, n as u64, false, metrics);
+                }
+                Err(EAGAIN) => {
+                    self.c_read = false;
+                }
+                Err(EINTR) => {}
+                Err(_) => return false,
+            }
+        }
+
+        metrics.tcp_pipelined.inc(1);
+
+        let mut sent = 0usize;
+        while sent < off {
+            match sys::send_nonblock(self.upstream_fd, &scratch[sent..off]) {
+                Ok(0) => {
+                    metrics.socks_errors.inc(1);
+                    return false;
+                }
+                Ok(w) => sent += w,
+                Err(EINTR) => continue,
+                Err(EAGAIN) => {
+                    self.u_write = false;
+                    self.c2u.copy_buf.clear();
+                    self.c2u.copy_buf.extend_from_slice(&scratch[sent..off]);
+                    self.c2u.copy_pos = 0;
+                    self.state = TcpState::PipelinedWrite;
+                    return true;
+                }
+                Err(_) => {
+                    metrics.socks_errors.inc(1);
+                    return false;
+                }
+            }
+        }
+
+        self.hs_pos = 0;
+        self.hs_len = 2;
+        self.u_read = true;
+        self.state = TcpState::PipelinedMethodRead;
+        true
+    }
+
+    fn flush_pipeline_tail(&mut self, metrics: &Metrics) -> bool {
+        while self.c2u.copy_pos < self.c2u.copy_buf.len() {
+            match sys::send_nonblock(self.upstream_fd, &self.c2u.copy_buf[self.c2u.copy_pos..]) {
+                Ok(0) => {
+                    metrics.socks_errors.inc(1);
+                    return false;
+                }
+                Ok(w) => self.c2u.copy_pos += w,
+                Err(EINTR) => continue,
+                Err(EAGAIN) => {
+                    self.u_write = false;
+                    return true;
+                }
+                Err(_) => {
+                    metrics.socks_errors.inc(1);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn flush_hs_write(&mut self, metrics: &Metrics) -> bool {
@@ -715,6 +927,7 @@ fn pump_direction(
                         in_readable,
                         out_writable,
                         is_c2u,
+                        false,
                         scratch,
                         metrics,
                     );
@@ -783,6 +996,7 @@ fn pump_direction(
                     in_readable,
                     out_writable,
                     is_c2u,
+                    false,
                     scratch,
                     metrics,
                 );
@@ -827,6 +1041,7 @@ fn pump_copy_direct(
     in_readable: &mut bool,
     out_writable: &mut bool,
     is_c2u: bool,
+    auto_promote: bool,
     scratch: &mut [u8],
     metrics: &Metrics,
 ) -> PumpResult {
@@ -878,6 +1093,15 @@ fn pump_copy_direct(
             }
             Ok(n) => {
                 budget = budget.saturating_sub(n);
+                dir.copy_stream_bytes = dir.copy_stream_bytes.saturating_add(n as u32);
+                if auto_promote
+                    && !dir.use_splice
+                    && (n >= AUTO_SPLICE_CHUNK_THRESHOLD
+                        || dir.copy_stream_bytes >= AUTO_SPLICE_STREAM_THRESHOLD)
+                {
+                    dir.use_splice = true;
+                    metrics.tcp_promoted_splice.inc(1);
+                }
                 let mut off = 0usize;
                 while off < n {
                     match sys::send_nonblock(out_fd, &scratch[off..n]) {

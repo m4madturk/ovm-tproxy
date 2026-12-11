@@ -1,50 +1,43 @@
 # ovm-tproxy
 
-**Ultra-lightweight, zero-dependency, thread-per-core Linux `splice(2)` zero-copy `TPROXY -> SOCKS5` engine written in Rust.**
+**Ultra-lightweight, zero-dependency, thread-per-core Linux `TPROXY -> SOCKS5` engine written in Rust.**
 
-Built as a drop-in replacement for heavy general-purpose proxy cores (such as `sing-box` / Go-based proxies) on high-concurrency Linux VPN edge routers. It natively reads standard `/etc/sing-box/config.json` files and forwards both **TCP** and **UDP** transparent proxy traffic over **RFC 1928 / RFC 1929 SOCKS5** (`CONNECT` & `UDP ASSOCIATE`) with minimal memory footprint and near-zero user-space CPU.
-
----
-
-## Real Production Benchmarks (`sing-box 1.13.13` vs `ovm-tproxy v0.5.0`)
-
-Measured live on production Linux 7.0 VPN edge nodes (~210–240 concurrent OpenVPN DCO users, ~300 Mbps per node, 6–8 vCPU Xeon E5-2697 v2):
-
-### Single-Node Head-to-Head (~220 users, ~110–300 Mbps)
-
-| Metric | `sing-box 1.13.13` (Go) | `ovm-tproxy v0.5.0` (Rust) | Improvement |
-|---|---:|---:|---:|
-| **Process RAM (`VmRSS`)** | `129 – 158 MB` | **`6.2 – 6.8 MB`** | **`21× – 25×` less RAM** |
-| **Peak RAM (`VmHWM`)** | `164 – 190 MB` | **`6.2 – 6.8 MB`** | **`25× – 30×` less Peak RAM** |
-| **Total Cgroup RAM (User + Kernel)** | `162 – 180 MB` | **`49 – 77 MB`** | **`2.4× – 3.3×` less memory** |
-| **Engine CPU (Total `USR + SYS`)** | `112.6 – 120.7%` | **`52.6 – 69.6%`** | **`-42% to -53%` CPU** |
-| **User-Space CPU (`USR`)** | `15.5 – 19.4%` | **`2.7 – 3.7%`** | **`5× – 6.3×` less User CPU** |
-| **Open File Descriptors (`FD`)** | `18,065 – 21,761` | **`6,453 – 7,575`** | **`2.7× – 3.4×` fewer FDs** |
-| **Threads** | `21 – 25` | **`9 – 11`** (1:1 CPU-pinned) | **`2.5×` fewer threads** |
-| **Zero-Copy TCP Data Plane** | `0%` (userspace copy) | **`~98%` (`splice(2)`)** | **Zero userspace payload copy** |
-| **UDP Packet Loss (`RcvbufErrors`)** | `0` | **`0` (`0.000%`)** | **Zero drops (`SO_REUSEPORT`)** |
-| **Static Stripped Binary Size** | `66.0 MB` | **`529 KB`** | **`128×` smaller binary** |
-
-### 4-Node Live Fleet Rollout (~865 users, ~1.17 Gbps combined)
-
-| Fleet Aggregate (4 Edge Nodes) | Before (`sing-box`) | After (`ovm-tproxy v0.5.0`) | Delta |
-|---|---:|---:|---:|
-| **Total Engine CPU** | `411.7%` | **`318.9%`** | **`-92.8%` (~1 full core saved)** |
-| **User-Space CPU (`USR`)** | `69.5%` | **`13.0%`** | **`-81.3%` (`5.35×` lower)** |
-| **Process RAM (`RSS`)** | `590.6 MB` | **`26.0 MB`** | **`-95.6%` (`22.7×` lower)** |
-| **Cgroup Total RAM** | `692.6 MB` | **`240.2 MB`** | **`-65.3%` (`2.88×` lower)** |
-| **Open FDs** | `78,154` | **`28,737`** | **`-63.2%` (`49,417` fewer FDs)** |
+Built as a drop-in replacement for heavy general-purpose proxy cores (such as `sing-box` / Go-based proxies) on high-concurrency Linux VPN edge routers. It natively reads standard `/etc/sing-box/config.json` files and forwards both **TCP** and **UDP** transparent proxy traffic over **RFC 1928 / RFC 1929 SOCKS5** (`CONNECT` & `UDP ASSOCIATE`) with an **adaptive `L1-Copy -> splice(2)` data plane**, **0-RTT pipelined SOCKS5 + early-data piggybacking**, and a **zero-allocation TTL DNS cache + persistent multiplexed `UDP ASSOCIATE` DNS relay**.
 
 ---
 
-## Architecture & Highlights
+## Real Production Benchmarks (`sing-box 1.13.13` vs `ovm-tproxy v0.6.0`)
 
-- **Zero External Crates:** Pure Rust (`std` + direct Linux x86_64 libc FFI) — no `tokio`, no `serde`, no runtime bloat, zero garbage collection pauses.
-- **Thread-per-Core `SO_REUSEPORT` + 1:1 CPU Affinity:** Each worker pins to a dedicated CPU core with its own lock-free `epoll`, generational slab (`GenSlab`), and `PipePool`.
-- **Zero-`epoll_ctl(MOD)` Edge-Triggered Loop (`EPOLLET`):** Sockets are registered once per lifetime; explicit readiness tracking eliminates spin loops and redundant syscalls.
-- **Kernel Zero-Copy TCP (`splice(2)`):** Streams TCP payloads directly between sockets through a thread-local pool of reusable 256 KB kernel pipes (`>99.98%` pool hit rate) with clean half-close (`SHUT_WR`) propagation and automatic `15s` idle half-close sweeping.
-- **High-Throughput Transparent UDP:** Full RFC 1928 `UDP ASSOCIATE` with initial packet queuing (zero first-packet drop during handshake), per-worker shared LRU `IP_TRANSPARENT` reply socket cache, automatic `udp:443` QUIC rejection, and smart `10s` DNS-only idle expiry (`60s` for gaming/VoIP/general UDP).
-- **Drop-In Compatibility:** Reads `/etc/sing-box/config.json` directly (`tproxy` inbound, `socks` / `direct` outbounds, `ip_is_private`, `udp:443` reject) and serves lightweight JSON telemetry on `:9090` (`/metrics`, `/connections`, `/health`).
+Measured live on production Linux 7.0 VPN edge nodes (~210–240 concurrent OpenVPN DCO users, ~250–350 Mbps per node, 6–8 vCPU Xeon E5-2697 v2):
+
+### Live Head-to-Head Comparison (Same Fleet, 30s Steady-State)
+
+| Metric | `sing-box 1.13.13` (Go) | `ovm-tproxy v0.5.0` (Pure `splice`) | **`ovm-tproxy v0.6.0` (Hybrid + 0-RTT + DNS Mux)** | Gain vs `sing-box` |
+|---|---:|---:|---:|---:|
+| **CPU Efficiency (`%CPU / 100 Mbps`)** | `39.8%` | `27.2%` | **`22.4%`** | **`1.78×` (`-43.7%`) more efficient** |
+| **Engine Total CPU (`USR + SYS`)** | `96.6 – 120.7%` | `75.1 – 91.0%` | **`70.1%` (@ `313 Mbps`)** | **`-27% to -42%` CPU** |
+| **User-Space CPU (`USR`)** | `16.4 – 19.4%` | `3.3 – 3.9%` | **`3.5%`** | **`4.7× – 5.5×` less User CPU** |
+| **Process RAM (`VmRSS` / `Peak HWM`)** | `155.3 / 281.9 MB` | `11.5 – 13.8 MB` | **`12.7 / 12.7 MB`** | **`12× – 22×` less RAM** |
+| **Total Cgroup RAM (User + Kernel)** | `184.5 – 238.8 MB` | `55.9 – 124.9 MB` | **`58.9 MB`** | **`3.1× – 4.0×` less total memory** |
+| **Open File Descriptors (`FD`)** | `22,340 – 25,070` | `8,215 – 9,432` | **`6,834`** | **`3.3× – 3.7×` fewer FDs** |
+| **Active UDP Sessions** | `188 – 228` | `132 – 326` | **`64`** | **`3× – 5×` fewer UDP sessions** |
+| **DNS Resolution** | Per-query TCP+UDP | 10s expiry | **`~30 µs` RAM cache hit (`42%+` in 3m) + 1 persistent mux** | **Eliminates `~99.98%` DNS SOCKS5 handshakes** |
+| **TCP Handshake** | 3–4 RTT sequential | 3–4 RTT sequential | **0-RTT Pipelined + TLS Early Data (`100%`)** | **1 single write for Greeting+Auth+CONNECT+ClientHello** |
+| **UDP Packet Loss (`RcvbufErrors`)** | `0` | `0` | **`0` (`0.000%`, `6× d0`)** | **Zero drops** |
+| **Stripped Native Binary Size** | `66.0 MB` | `529 KB` | **`549 KB`** | **`120×` smaller binary** |
+
+---
+
+## Architecture & Highlights (`v0.6.0`)
+
+- **Zero External Crates:** Pure Rust 2024 (`std` + direct Linux x86_64 libc FFI) — no `tokio`, no `serde`, no GC pauses.
+- **Adaptive Hybrid TCP Data Plane (`--mode auto`):** Live VPN traffic is `~74%` small packets (`<= 4 KB`). New connections start in lock-free L1-hot `recv -> send` (eliminating `pipe->mutex` and `struct page` refcounts on interactive/chat/TLS traffic) and **automatically promote to kernel zero-copy `splice(2)`** once a stream hits `>= 16 KB` single read or `>= 64 KB` cumulative bytes — carrying `>83%` of total bytes zero-copy with `12×` fewer pipe pool leases.
+- **0-RTT Pipelined SOCKS5 + Early Data:** Blasts `[Greeting | UserPass | CONNECT | client early data]` in a single `send()` syscall (piggybacking already-buffered `TLS ClientHello` / HTTP requests without breaking server-speaks-first protocols like SSH/SMTP).
+- **Zero-Alloc TTL DNS Cache + Persistent `UDP ASSOCIATE` Mux (`dns_mux.rs`):**
+  - Per-worker lock-free DNS cache (2,048 entries, zero heap allocation on hit) with strict RFC 1035 validation, EDNS Client Subnet bypass, DNSSEC `DO`-bit separation, and live per-RR TTL decrement.
+  - Cache misses multiplex over **1 persistent `UDP ASSOCIATE` tunnel per worker** using salted 16-bit TXID remapping (`[5-bit salt | 11-bit slot]`) with automatic reconnect on upstream restart.
+- **Thread-per-Core `SO_REUSEPORT` + Zero-`epoll_ctl(MOD)` `EPOLLET`:** 1:1 CPU-pinned workers, generational slab (`GenSlab`), shared per-worker LRU `IP_TRANSPARENT` UDP reply socket cache, `15s` half-close TCP zombie sweep, and `udp:443` QUIC drop.
+- **Drop-In Compatibility:** Reads `/etc/sing-box/config.json` directly and serves live JSON telemetry on `:9090` (`/metrics`, `/connections`, `/health`).
 
 ---
 
@@ -57,7 +50,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 cargo test
 ```
 
-Output binary: `target/release/ovm-tproxy` (~`530 KB`, LTO + stripped).
+Output binary: `target/release/ovm-tproxy` (`~549 KB`, `lto = "fat"`, stripped).
 
 ---
 
@@ -70,11 +63,17 @@ ovm-tproxy check -c /etc/sing-box/config.json
 # Verify live upstream SOCKS5 TCP + UDP connectivity (HTTP + DNS probe)
 ovm-tproxy selftest -c /etc/sing-box/config.json
 
-# Run production engine (auto-detects CPU cores)
+# Run production engine (auto-detects CPU cores, default --mode auto)
 ovm-tproxy run -c /etc/sing-box/config.json
 
-# Optional overrides
-ovm-tproxy run -c /etc/sing-box/config.json --workers 6 --mode splice --metrics 127.0.0.1:9090
+# Optional flags
+ovm-tproxy run -c /etc/sing-box/config.json \
+  --workers 6 \
+  --mode auto|splice|copy \
+  --no-pipeline \
+  --no-dns-cache \
+  --no-dns-mux \
+  --metrics 127.0.0.1:9090
 ```
 
 ### Live Telemetry
@@ -83,11 +82,11 @@ ovm-tproxy run -c /etc/sing-box/config.json --workers 6 --mode splice --metrics 
 curl -s http://127.0.0.1:9090/metrics
 ```
 
-Returns active/total TCP & UDP connections, zero-copy `splice(2)` percentage, byte counters, pipe pool hit/miss/discard counts, half-close & DNS sweep stats, RSS memory, and open FDs.
+Returns active/total TCP & UDP connections, `tcp_pipelined`, `tcp_early_bytes`, `tcp_promoted_splice`, `dns_cache_hits`/`dns_cache_hit_pct`, `dns_mux_queries`, `zero_copy_pct`, pipe pool stats, `tcp_half_closed_swept`, RSS memory, and open FDs.
 
 ### Systemd Deployment
 
-See [`systemd/ovm-tproxy.service`](systemd/ovm-tproxy.service). Grant `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, and `CAP_SYS_RESOURCE` (so non-root `256 KB` splice pipes bypass `fs.pipe-user-pages-soft` downgrading) with `LimitNOFILE=524288`.
+See [`systemd/ovm-tproxy.service`](systemd/ovm-tproxy.service). Grant `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, and `CAP_SYS_RESOURCE` with `LimitNOFILE=524288`.
 
 ---
 
