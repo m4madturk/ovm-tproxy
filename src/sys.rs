@@ -41,10 +41,13 @@ pub const IPV6_RECVORIGDSTADDR: i32 = 74;
 pub const IPV6_ORIGDSTADDR: i32 = 74;
 
 pub const TCP_NODELAY: i32 = 1;
+pub const TCP_MAXSEG: i32 = 2;
 pub const TCP_KEEPIDLE: i32 = 4;
 pub const TCP_KEEPINTVL: i32 = 5;
 pub const TCP_KEEPCNT: i32 = 6;
 pub const TCP_QUICKACK: i32 = 12;
+pub const TCP_CONGESTION: i32 = 13;
+pub const TCP_NOTSENT_LOWAT: i32 = 25;
 
 pub const F_SETPIPE_SZ: i32 = 1031;
 
@@ -270,6 +273,64 @@ pub fn setsockopt_i32(fd: i32, level: i32, opt: i32, val: i32) -> Result<(), i32
 }
 
 #[inline]
+pub fn setsockopt_bytes(fd: i32, level: i32, opt: i32, val: &[u8]) -> Result<(), i32> {
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            level,
+            opt,
+            val.as_ptr().cast::<c_void>(),
+            val.len() as u32,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(errno()) }
+}
+
+#[inline]
+pub fn set_tcp_quickack(fd: i32) {
+    let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_QUICKACK, 1);
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientTcpTuning {
+    pub notsent_lowat: u32,
+    pub quickack: bool,
+    pub congestion: Option<String>,
+    pub maxseg: u32,
+}
+
+impl ClientTcpTuning {
+    /// Apply listener-inheritable Split-Brain TCP options before `listen()`.
+    pub fn apply_to_listener(&self, fd: i32) {
+        if self.notsent_lowat > 0 {
+            let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, self.notsent_lowat as i32);
+        }
+        if self.maxseg >= 536 {
+            let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_MAXSEG, self.maxseg as i32);
+        }
+        if let Some(ref cc) = self.congestion {
+            if !cc.is_empty() {
+                let _ = setsockopt_bytes(fd, IPPROTO_TCP, TCP_CONGESTION, cc.as_bytes());
+            }
+        }
+        if self.quickack {
+            set_tcp_quickack(fd);
+        }
+    }
+
+    /// Apply per-accepted-socket options that Linux does not persistently inherit.
+    #[inline]
+    pub fn apply_to_accepted(&self, fd: i32) {
+        if self.notsent_lowat > 0 {
+            let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, self.notsent_lowat as i32);
+        }
+        if self.quickack {
+            set_tcp_quickack(fd);
+        }
+    }
+}
+
+#[inline]
 pub fn get_so_error(fd: i32) -> i32 {
     let mut err: i32 = 0;
     let mut len: u32 = size_of::<i32>() as u32;
@@ -461,7 +522,11 @@ fn from_raw_sockaddr(st: &SockAddrStorage) -> Option<SocketAddr> {
     }
 }
 
-pub fn create_tproxy_tcp_listener(addr: SocketAddr, reuseport: bool) -> Result<i32, i32> {
+pub fn create_tproxy_tcp_listener(
+    addr: SocketAddr,
+    reuseport: bool,
+    client_tcp: &ClientTcpTuning,
+) -> Result<i32, i32> {
     let domain = if addr.is_ipv6() { AF_INET6 } else { AF_INET };
     let fd = unsafe { socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -476,8 +541,9 @@ pub fn create_tproxy_tcp_listener(addr: SocketAddr, reuseport: bool) -> Result<i
             let _ = setsockopt_i32(fd, SOL_IPV6, IPV6_V6ONLY, 0);
         }
         setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
-        // Set TCP_NODELAY + SO_KEEPALIVE ONCE on listener so accepted sockets inherit them (0 syscalls/accept!)
+        // Set TCP_NODELAY + SO_KEEPALIVE + Split-Brain client TCP tuning ONCE on listener
         tune_tcp_socket(fd);
+        client_tcp.apply_to_listener(fd);
         let (raw, len) = to_raw_sockaddr(addr);
         if unsafe { bind(fd, (&raw as *const SockAddrStorage).cast::<c_void>(), len) } != 0 {
             return Err(errno());

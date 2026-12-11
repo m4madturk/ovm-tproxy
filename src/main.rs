@@ -36,9 +36,9 @@ extern "C" fn handle_term_signal(_sig: i32) {
 
 fn print_usage() {
     eprintln!(
-        "ovm-tproxy 0.6.0 — Zero-RTT Hybrid Thread-per-Core Rust TPROXY->SOCKS5 Engine\n\
+        "ovm-tproxy 0.7.0 — Split-Brain TCP + Zero-RTT Hybrid Thread-per-Core Rust TPROXY->SOCKS5 Engine\n\
          Usage:\n\
-           ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--metrics 127.0.0.1:9090]\n\
+           ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--client-notsent-lowat BYTES] [--client-cc ALGO] [--client-maxseg BYTES] [--no-client-quickack] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--metrics 127.0.0.1:9090]\n\
            ovm-tproxy check -c <config.json>\n\
            ovm-tproxy selftest -c <config.json>\n\
            ovm-tproxy version"
@@ -55,6 +55,10 @@ fn main() {
     let mut disable_pipeline = false;
     let mut disable_dns_cache = false;
     let mut disable_dns_mux = false;
+    let mut client_lowat_override: Option<u32> = None;
+    let mut client_cc_override: Option<String> = None;
+    let mut client_maxseg_override: Option<u32> = None;
+    let mut disable_client_quickack = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -100,6 +104,25 @@ fn main() {
             "--no-pipeline" => disable_pipeline = true,
             "--no-dns-cache" => disable_dns_cache = true,
             "--no-dns-mux" => disable_dns_mux = true,
+            "--no-client-quickack" => disable_client_quickack = true,
+            "--client-notsent-lowat" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    client_lowat_override = v.parse().ok();
+                }
+            }
+            "--client-cc" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    client_cc_override = Some(v.clone());
+                }
+            }
+            "--client-maxseg" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    client_maxseg_override = v.parse().ok();
+                }
+            }
             "--metrics" => {
                 i += 1;
                 if let Some(m) = args.get(i) {
@@ -120,7 +143,7 @@ fn main() {
     }
 
     if mode == "version" {
-        println!("ovm-tproxy 0.6.0 (adaptive L1-copy->splice(2) + 0-RTT pipelined SOCKS5 + zero-alloc TTL DNS cache & persistent UDP ASSOCIATE mux)");
+        println!("ovm-tproxy 0.7.0 (Split-Brain per-socket TCP tuning + adaptive L1-copy->splice(2) + 0-RTT pipelined SOCKS5 + TTL DNS cache & UDP ASSOCIATE mux)");
         return;
     }
 
@@ -146,6 +169,22 @@ fn main() {
     }
     if disable_dns_mux {
         cfg.dns_mux = false;
+    }
+    if disable_client_quickack {
+        cfg.client_quickack = false;
+    }
+    if let Some(v) = client_lowat_override {
+        cfg.client_notsent_lowat = v;
+    }
+    if let Some(cc) = client_cc_override {
+        cfg.client_cc = if cc.is_empty() || cc == "default" || cc == "inherit" {
+            None
+        } else {
+            Some(cc)
+        };
+    }
+    if let Some(ms) = client_maxseg_override {
+        cfg.client_maxseg = ms;
     }
     if let Some(m) = metrics_override {
         cfg.metrics_addr = if m == "off" || m == "none" {
@@ -212,10 +251,14 @@ fn main() {
     }
 
     eprintln!(
-        "[ovm-tproxy] starting 0.6.0 | listen={} | workers={} | mode={:?} | pipeline={} | dns_mux={}(cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
+        "[ovm-tproxy] starting 0.7.0 | listen={} | workers={} | mode={:?} | client_tcp=(lowat={}B cc={} quickack={} maxseg={}) | pipeline={} | dns_mux={}(cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
         cfg.listen_addr,
         cfg.workers,
         cfg.relay_mode,
+        cfg.client_notsent_lowat,
+        cfg.client_cc.as_deref().unwrap_or("inherit"),
+        cfg.client_quickack,
+        cfg.client_maxseg,
         cfg.socks5_pipeline,
         cfg.dns_mux,
         cfg.dns_cache,

@@ -122,7 +122,7 @@ impl Metrics {
         };
         format!(
             concat!(
-                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"0.6.0\",",
+                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"0.7.0\",",
                 "\"workers\":{},\"uptime_sec\":{},",
                 "\"tcp_active\":{},\"tcp_total\":{},\"tcp_half_closed_swept\":{},",
                 "\"tcp_pipelined\":{},\"tcp_early_bytes\":{},\"tcp_promoted_splice\":{},",

@@ -163,6 +163,7 @@ impl TcpConn {
         upstream_cfg: Option<&Socks5Upstream>,
         relay_mode: RelayMode,
         pipeline: bool,
+        client_quickack: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
@@ -173,7 +174,7 @@ impl TcpConn {
             }
         }
         if self.state == TcpState::Relaying {
-            return self.drive_relay(relay_mode, pool, scratch, metrics);
+            return self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics);
         }
         Step::Keep
     }
@@ -187,6 +188,7 @@ impl TcpConn {
         upstream_cfg: Option<&Socks5Upstream>,
         relay_mode: RelayMode,
         pipeline: bool,
+        client_quickack: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
@@ -239,7 +241,7 @@ impl TcpConn {
             self.u_write = true;
         }
 
-        self.drive_relay(relay_mode, pool, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics)
     }
 
     /// Resume a connection that hit `FAIRNESS_BUDGET` on the previous tick.
@@ -247,6 +249,7 @@ impl TcpConn {
     pub fn on_reschedule(
         &mut self,
         relay_mode: RelayMode,
+        client_quickack: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
@@ -256,12 +259,13 @@ impl TcpConn {
         if self.state != TcpState::Relaying {
             return Step::Keep;
         }
-        self.drive_relay(relay_mode, pool, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics)
     }
 
     fn drive_relay(
         &mut self,
         relay_mode: RelayMode,
+        client_quickack: bool,
         pool: &mut PipePool,
         scratch: &mut [u8],
         metrics: &Metrics,
@@ -308,8 +312,17 @@ impl TcpConn {
                 )
             };
             match res {
-                PumpResult::Ok => {}
-                PumpResult::BudgetHit => need_resched = true,
+                PumpResult::Ok => {
+                    if client_quickack && !self.c2u.eof_in {
+                        sys::set_tcp_quickack(self.client_fd);
+                    }
+                }
+                PumpResult::BudgetHit => {
+                    if client_quickack && !self.c2u.eof_in {
+                        sys::set_tcp_quickack(self.client_fd);
+                    }
+                    need_resched = true;
+                }
                 PumpResult::Error => return Step::Close,
             }
         }
@@ -347,8 +360,17 @@ impl TcpConn {
                 )
             };
             match res {
-                PumpResult::Ok => {}
-                PumpResult::BudgetHit => need_resched = true,
+                PumpResult::Ok => {
+                    if client_quickack && !self.c2u.eof_in {
+                        sys::set_tcp_quickack(self.client_fd);
+                    }
+                }
+                PumpResult::BudgetHit => {
+                    if client_quickack && !self.c2u.eof_in {
+                        sys::set_tcp_quickack(self.client_fd);
+                    }
+                    need_resched = true;
+                }
                 PumpResult::Error => return Step::Close,
             }
         }

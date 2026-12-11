@@ -39,6 +39,10 @@ pub struct EngineConfig {
     pub socks5_pipeline: bool,
     pub dns_mux: bool,
     pub dns_cache: bool,
+    pub client_notsent_lowat: u32,
+    pub client_quickack: bool,
+    pub client_cc: Option<String>,
+    pub client_maxseg: u32,
 }
 
 impl EngineConfig {
@@ -191,6 +195,10 @@ impl EngineConfig {
             socks5_pipeline: true,
             dns_mux: true,
             dns_cache: true,
+            client_notsent_lowat: 65536,
+            client_quickack: true,
+            client_cc: None,
+            client_maxseg: 0,
         })
     }
 }

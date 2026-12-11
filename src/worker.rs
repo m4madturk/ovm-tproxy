@@ -116,8 +116,14 @@ pub fn run_worker(
     sys::pin_thread_to_cpu(worker_id);
 
     let reuseport = cfg.workers > 1;
+    let client_tcp = sys::ClientTcpTuning {
+        notsent_lowat: cfg.client_notsent_lowat,
+        quickack: cfg.client_quickack,
+        congestion: cfg.client_cc.clone(),
+        maxseg: cfg.client_maxseg,
+    };
     let epfd = sys::epoll_create().map_err(|e| format!("epoll_create1 errno={}", e))?;
-    let tcp_listen_fd = sys::create_tproxy_tcp_listener(cfg.listen_addr, reuseport)
+    let tcp_listen_fd = sys::create_tproxy_tcp_listener(cfg.listen_addr, reuseport, &client_tcp)
         .map_err(|e| format!("tproxy tcp bind {} errno={}", cfg.listen_addr, e))?;
     let udp_listen_fd = sys::create_tproxy_udp_socket(cfg.listen_addr, reuseport, cfg.udp_buf_size)
         .map_err(|e| {
@@ -168,7 +174,14 @@ pub fn run_worker(
                 break;
             };
             let step = if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
-                conn.on_reschedule(cfg.relay_mode, &mut pipe_pool, &mut scratch, &metrics, now_sec)
+                conn.on_reschedule(
+                    cfg.relay_mode,
+                    cfg.client_quickack,
+                    &mut pipe_pool,
+                    &mut scratch,
+                    &metrics,
+                    now_sec,
+                )
             } else {
                 Step::Keep
             };
@@ -195,6 +208,7 @@ pub fn run_worker(
                     for _ in 0..ACCEPT_BURST {
                         match sys::accept_tproxy(tcp_listen_fd) {
                             Ok(Some((client_fd, _peer, orig_dst))) => {
+                                client_tcp.apply_to_accepted(client_fd);
                                 handle_new_tcp(
                                     epfd,
                                     client_fd,
@@ -271,6 +285,7 @@ pub fn run_worker(
                             cfg.upstream.as_ref(),
                             cfg.relay_mode,
                             cfg.socks5_pipeline,
+                            cfg.client_quickack,
                             &mut pipe_pool,
                             &mut scratch,
                             &metrics,
@@ -426,6 +441,7 @@ fn handle_new_tcp(
         cfg.upstream.as_ref(),
         cfg.relay_mode,
         cfg.socks5_pipeline,
+        cfg.client_quickack,
         pipe_pool,
         scratch,
         metrics,
