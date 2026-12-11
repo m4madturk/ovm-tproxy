@@ -1,0 +1,15 @@
+[package]
+name = "ovm-tproxy"
+version = "0.5.0"
+edition = "2024"
+description = "Ultra-high-performance Thread-per-Core Zero-Copy Linux splice(2) TPROXY -> SOCKS5 engine"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false

@@ -1,0 +1,16 @@
+[Unit]
+Description=Zero-Copy Rust TPROXY->SOCKS5 Engine (ovm-tproxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sing-box
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_RESOURCE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_RESOURCE
+ExecStart=/usr/local/bin/ovm-tproxy run -c /etc/sing-box/config.json
+Restart=always
+RestartSec=1
+LimitNOFILE=524288
+
+[Install]
+WantedBy=multi-user.target
