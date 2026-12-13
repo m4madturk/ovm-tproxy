@@ -1,14 +1,16 @@
 //! Thread-per-core Linux `epoll` (`EPOLLET` zero-`epoll_ctl`) + `SO_REUSEPORT` worker event loop.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::config::{self, EngineConfig};
+use crate::dns_cache::SharedDnsCache;
 use crate::dns_mux::DnsMux;
 use crate::metrics::Metrics;
+use crate::octolink::{self, RetryDetector, StandbyPool, TrafficDna, OL_REQ_RETRY_BOOST, STANDBY_TARGET_PER_WORKER};
+use crate::octosync::SyncState;
 use crate::pipe_pool::PipePool;
 use crate::sys::{self, EpollEvent, EPOLLET, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use crate::tcp_conn::{Step, TcpConn, TcpState};
@@ -22,6 +24,7 @@ const KIND_UDP_CTRL: u8 = 4;
 const KIND_UDP_RELAY: u8 = 5;
 const KIND_DNS_MUX_CTRL: u8 = 6;
 const KIND_DNS_MUX_RELAY: u8 = 7;
+const KIND_STANDBY: u8 = 8;
 
 const TCP_ET_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
@@ -110,6 +113,9 @@ pub fn run_worker(
     worker_id: usize,
     cfg: Arc<EngineConfig>,
     metrics: Arc<Metrics>,
+    dns_cache: Arc<SharedDnsCache>,
+    sync_state: Arc<SyncState>,
+    retry_det: Arc<RetryDetector>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // Pin each worker 1:1 to its CPU core for L1/L2 locality and minimal p99 tail jitter.
@@ -140,21 +146,24 @@ pub fn run_worker(
 
     let mut tcp_slab: GenSlab<TcpConn> = GenSlab::with_capacity(1024);
     let mut udp_slab: GenSlab<UdpSession> = GenSlab::with_capacity(256);
-    let mut udp_by_client: HashMap<SocketAddr, (u32, u32)> = HashMap::with_capacity(256);
+    let mut udp_by_client: HashMap<(SocketAddr, bool, bool), (u32, u32)> = HashMap::with_capacity(256);
     let mut udp_reply_cache = UdpReplyCache::new(256);
     let mut dns_mux = DnsMux::new(
         make_token(KIND_DNS_MUX_CTRL, 0, 0),
         make_token(KIND_DNS_MUX_RELAY, 0, 0),
+        Arc::clone(&dns_cache),
+        Arc::clone(&sync_state),
     );
+    let mut standby_pool = StandbyPool::new(KIND_STANDBY, STANDBY_TARGET_PER_WORKER);
     let mut resched_q: VecDeque<(u32, u32)> = VecDeque::with_capacity(128);
 
-    let mut pipe_pool = PipePool::new(64, cfg.pipe_size);
+    let mut pipe_pool = PipePool::new(128, 24, cfg.pipe_size);
     let mut scratch = vec![0u8; 65536];
     let mut udp_pkt_buf = vec![0u8; 65536];
     let mut events = [EpollEvent { events: 0, data: 0 }; MAX_EVENTS];
 
-    let start = Instant::now();
     let mut last_sweep = 0u64;
+    let mut last_1s = 0u64;
 
     while !shutdown.load(Ordering::Relaxed) {
         let timeout_ms = if resched_q.is_empty() { 250 } else { 0 };
@@ -165,7 +174,7 @@ pub fn run_worker(
                 break;
             }
         };
-        let now_sec = start.elapsed().as_secs();
+        let now_sec = metrics.started_at.elapsed().as_secs();
 
         // 1. Drain any fairness-yielded connections first (bounded to current queue length)
         let pending_resched = resched_q.len();
@@ -174,6 +183,7 @@ pub fn run_worker(
                 break;
             };
             let step = if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
+                conn.in_resched = false;
                 conn.on_reschedule(
                     cfg.relay_mode,
                     cfg.client_quickack,
@@ -187,9 +197,19 @@ pub fn run_worker(
             };
             match step {
                 Step::Keep => {}
-                Step::Reschedule => resched_q.push_back((slot, epoch)),
-                Step::Close => {
+                Step::Reschedule => {
+                    if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
+                        if !conn.in_resched {
+                            conn.in_resched = true;
+                            resched_q.push_back((slot, epoch));
+                        }
+                    }
+                }
+                Step::Close | Step::StandbyRetry => {
                     if let Some(conn) = tcp_slab.remove(slot, epoch) {
+                        if conn.was_short_failed(now_sec) {
+                            retry_det.record_short_fail(conn.client_ip, conn.orig_dst, now_sec);
+                        }
                         conn.close(&mut pipe_pool, &metrics);
                         metrics.tcp_active.add(-1);
                     }
@@ -207,13 +227,18 @@ pub fn run_worker(
                 KIND_TCP_LISTEN => {
                     for _ in 0..ACCEPT_BURST {
                         match sys::accept_tproxy(tcp_listen_fd) {
-                            Ok(Some((client_fd, _peer, orig_dst))) => {
+                            Ok(Some((client_fd, peer, orig_dst))) => {
                                 client_tcp.apply_to_accepted(client_fd);
                                 handle_new_tcp(
                                     epfd,
                                     client_fd,
+                                    peer.ip(),
                                     orig_dst,
                                     &cfg,
+                                    &dns_cache,
+                                    &sync_state,
+                                    &mut standby_pool,
+                                    &retry_det,
                                     &mut tcp_slab,
                                     &mut resched_q,
                                     &mut pipe_pool,
@@ -231,7 +256,7 @@ pub fn run_worker(
                     for _ in 0..UDP_BURST {
                         match sys::recvmsg_orig_dst(udp_listen_fd, &mut scratch) {
                             Ok(Some((len, client_addr, orig_dst))) => {
-                                if cfg.reject_udp_443 && orig_dst.port() == 443 {
+                                if (cfg.reject_udp_443 || sync_state.block_quic()) && orig_dst.port() == 443 {
                                     metrics.quic_dropped.inc(1);
                                     continue;
                                 }
@@ -248,6 +273,7 @@ pub fn run_worker(
                                                 &scratch[..len],
                                                 up,
                                                 cfg.dns_cache,
+                                                cfg.reject_udp_443,
                                                 &mut udp_reply_cache,
                                                 &mut udp_pkt_buf,
                                                 &metrics,
@@ -265,6 +291,7 @@ pub fn run_worker(
                                     &scratch[..len],
                                     &mut udp_pkt_buf,
                                     &cfg,
+                                    &sync_state,
                                     &mut udp_slab,
                                     &mut udp_by_client,
                                     &metrics,
@@ -278,7 +305,7 @@ pub fn run_worker(
                 }
                 KIND_TCP_CLIENT | KIND_TCP_UPSTREAM => {
                     let is_client = kind == KIND_TCP_CLIENT;
-                    let step = if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
+                    let mut step = if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
                         conn.on_event(
                             is_client,
                             ev_flags,
@@ -294,11 +321,38 @@ pub fn run_worker(
                     } else {
                         Step::Keep
                     };
+                    if step == Step::StandbyRetry {
+                        if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
+                            let utok = make_token(KIND_TCP_UPSTREAM, epoch, slot);
+                            step = retry_standby(
+                                epfd,
+                                utok,
+                                conn,
+                                &cfg,
+                                &sync_state,
+                                &mut pipe_pool,
+                                &mut scratch,
+                                &metrics,
+                            );
+                        } else {
+                            step = Step::Keep;
+                        }
+                    }
                     match step {
                         Step::Keep => {}
-                        Step::Reschedule => resched_q.push_back((slot, epoch)),
-                        Step::Close => {
+                        Step::Reschedule => {
+                            if let Some(conn) = tcp_slab.get_mut(slot, epoch) {
+                                if !conn.in_resched {
+                                    conn.in_resched = true;
+                                    resched_q.push_back((slot, epoch));
+                                }
+                            }
+                        }
+                        Step::Close | Step::StandbyRetry => {
                             if let Some(conn) = tcp_slab.remove(slot, epoch) {
+                                if conn.was_short_failed(now_sec) {
+                                    retry_det.record_short_fail(conn.client_ip, conn.orig_dst, now_sec);
+                                }
                                 conn.close(&mut pipe_pool, &metrics);
                                 metrics.tcp_active.add(-1);
                             }
@@ -340,7 +394,27 @@ pub fn run_worker(
                 KIND_DNS_MUX_RELAY => {
                     dns_mux.on_relay_readable(&mut udp_reply_cache, &mut scratch, &metrics, now_sec);
                 }
+                KIND_STANDBY => {
+                    standby_pool.on_event(slot as usize, epoch, ev_flags);
+                }
                 _ => {}
+            }
+        }
+
+        // 2b. 1-second Standby Pool warm replenishment & telemetry gauge update
+        if now_sec != last_1s {
+            last_1s = now_sec;
+            let ol_on = cfg.octolink_enabled && sync_state.octolink_ready();
+            if ol_on {
+                if let Some(up) = cfg.upstream.as_ref() {
+                    standby_pool.replenish(epfd, up, 4, now_sec);
+                }
+            }
+            standby_pool.record_metric_ready(worker_id, &metrics);
+            pipe_pool.replenish_step(2);
+            metrics.set_worker_warm_pipes(worker_id, pipe_pool.cached_len());
+            if worker_id == 0 {
+                metrics.dns_entries_gauge.store(dns_cache.len(), Ordering::Relaxed);
             }
         }
 
@@ -357,8 +431,11 @@ pub fn run_worker(
                 &metrics,
             );
             dns_mux.sweep(now_sec);
+            standby_pool.sweep(now_sec, cfg.octolink_enabled && sync_state.octolink_ready());
         }
     }
+
+    standby_pool.close_all();
 
     for idx in 0..tcp_slab.entries.len() as u32 {
         let epoch = tcp_slab.entries[idx as usize].generation;
@@ -378,11 +455,62 @@ pub fn run_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn retry_standby(
+    epfd: i32,
+    utok: u64,
+    conn: &mut TcpConn,
+    cfg: &EngineConfig,
+    sync_state: &SyncState,
+    pipe_pool: &mut PipePool,
+    scratch: &mut [u8],
+    metrics: &Metrics,
+) -> Step {
+    // CRITICAL: set upstream_fd = -1 IMMEDIATELY after close_fd to prevent multithreaded FD double-close!
+    sys::close_fd(conn.upstream_fd);
+    conn.upstream_fd = -1;
+    let Some(up) = cfg.upstream.as_ref() else {
+        return Step::Close;
+    };
+    match sys::connect_nonblocking(up.addr) {
+        Ok((new_fd, new_conn_now)) if sys::epoll_add(epfd, new_fd, TCP_ET_MASK, utok).is_ok() => {
+            conn.upstream_fd = new_fd;
+            conn.used_standby = false;
+            conn.is_octolink = cfg.octolink_enabled && sync_state.octolink_ready();
+            conn.u_write = new_conn_now;
+            conn.u_read = new_conn_now;
+            conn.state = TcpState::ConnectingUpstream;
+            conn.kickstart(
+                cfg.upstream.as_ref(),
+                cfg.relay_mode,
+                cfg.socks5_pipeline,
+                cfg.client_quickack,
+                pipe_pool,
+                scratch,
+                metrics,
+            )
+        }
+        Ok((new_fd, _)) => {
+            sys::close_fd(new_fd);
+            Step::Close
+        }
+        Err(_) => {
+            metrics.socks_errors.inc(1);
+            Step::Close
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_new_tcp(
     epfd: i32,
     client_fd: i32,
+    client_ip: IpAddr,
     orig_dst: SocketAddr,
     cfg: &EngineConfig,
+    dns_cache: &SharedDnsCache,
+    sync_state: &SyncState,
+    standby_pool: &mut StandbyPool,
+    retry_det: &RetryDetector,
     tcp_slab: &mut GenSlab<TcpConn>,
     resched_q: &mut VecDeque<(u32, u32)>,
     pipe_pool: &mut PipePool,
@@ -393,43 +521,105 @@ fn handle_new_tcp(
     let direct = cfg.upstream.is_none()
         || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
 
-    let connect_target = if direct {
-        orig_dst
-    } else {
-        cfg.upstream.as_ref().unwrap().addr
-    };
-
-    let (upstream_fd, connected_now) = match sys::connect_nonblocking(connect_target) {
-        Ok(res) => res,
-        Err(_) => {
-            metrics.socks_errors.inc(1);
-            sys::close_fd(client_fd);
-            return;
+    if !direct && orig_dst.port() == 443 {
+        if let IpAddr::V4(v4) = orig_dst.ip() {
+            dns_cache.note_tcp443(v4);
         }
+    }
+
+    let use_octolink = !direct && cfg.octolink_enabled && sync_state.octolink_ready();
+    let dna_lane = if use_octolink {
+        octolink::classify_tcp_dna(orig_dst)
+    } else {
+        TrafficDna::Auto
     };
+    let mut req_flags = 0u8;
+    if use_octolink && retry_det.check_and_consume(client_ip, orig_dst, now_sec) {
+        req_flags |= OL_REQ_RETRY_BOOST;
+        metrics.retry_boosts.inc(1);
+    }
+    if use_octolink {
+        match dna_lane {
+            TrafficDna::Realtime => metrics.dna_realtime.inc(1),
+            TrafficDna::Interactive => metrics.dna_interactive.inc(1),
+            _ => {}
+        }
+    }
 
     let (slot, epoch) = tcp_slab.allocate();
+    let ctok = make_token(KIND_TCP_CLIENT, epoch, slot);
+    let utok = make_token(KIND_TCP_UPSTREAM, epoch, slot);
+
+    if sys::epoll_add(epfd, client_fd, TCP_ET_MASK, ctok).is_err() {
+        sys::close_fd(client_fd);
+        tcp_slab.free.push(slot);
+        return;
+    }
+
+    // Try Pre-Authenticated Standby LAN Socket Pool first (0ms LAN connect, 0 auth overhead!)
+    let mut used_standby = false;
+    let (mut upstream_fd, mut connected_now) = if use_octolink {
+        if let Some(sb_fd) = standby_pool.pop_ready(now_sec) {
+            if sys::epoll_mod(epfd, sb_fd, TCP_ET_MASK, utok).is_ok() {
+                used_standby = true;
+                // Keep warm pool topped up during active bursts
+                if standby_pool.ready_count() < 4 {
+                    if let Some(up) = cfg.upstream.as_ref() {
+                        standby_pool.replenish(epfd, up, 2, now_sec);
+                    }
+                }
+                (sb_fd, true)
+            } else {
+                sys::close_fd(sb_fd);
+                (-1, false)
+            }
+        } else {
+            (-1, false)
+        }
+    } else {
+        (-1, false)
+    };
+
+    if upstream_fd < 0 {
+        let connect_target = if direct {
+            orig_dst
+        } else {
+            cfg.upstream.as_ref().unwrap().addr
+        };
+        match sys::connect_nonblocking(connect_target) {
+            Ok((fd, conn_now)) => {
+                if sys::epoll_add(epfd, fd, TCP_ET_MASK, utok).is_err() {
+                    sys::close_fd(fd);
+                    sys::close_fd(client_fd);
+                    tcp_slab.free.push(slot);
+                    return;
+                }
+                upstream_fd = fd;
+                connected_now = conn_now;
+            }
+            Err(_) => {
+                metrics.socks_errors.inc(1);
+                sys::close_fd(client_fd);
+                tcp_slab.free.push(slot);
+                return;
+            }
+        }
+    }
+
     let mut conn = TcpConn::new(
         client_fd,
         upstream_fd,
+        client_ip,
         orig_dst,
         direct,
+        use_octolink,
+        used_standby,
+        dna_lane,
+        req_flags,
         connected_now,
         cfg.relay_mode,
         now_sec,
     );
-
-    let ctok = make_token(KIND_TCP_CLIENT, epoch, slot);
-    let utok = make_token(KIND_TCP_UPSTREAM, epoch, slot);
-
-    // Register BOTH sockets ONCE with EPOLLET — ZERO epoll_ctl(MOD) for entire connection life!
-    if sys::epoll_add(epfd, client_fd, TCP_ET_MASK, ctok).is_err()
-        || sys::epoll_add(epfd, upstream_fd, TCP_ET_MASK, utok).is_err()
-    {
-        conn.close(pipe_pool, metrics);
-        tcp_slab.free.push(slot);
-        return;
-    }
 
     metrics.tcp_total.inc(1);
     metrics.tcp_active.add(1);
@@ -437,7 +627,7 @@ fn handle_new_tcp(
         metrics.direct_conns.inc(1);
     }
 
-    match conn.kickstart(
+    let step = match conn.kickstart(
         cfg.upstream.as_ref(),
         cfg.relay_mode,
         cfg.socks5_pipeline,
@@ -446,12 +636,27 @@ fn handle_new_tcp(
         scratch,
         metrics,
     ) {
+        Step::StandbyRetry => retry_standby(
+            epfd,
+            utok,
+            &mut conn,
+            cfg,
+            sync_state,
+            pipe_pool,
+            scratch,
+            metrics,
+        ),
+        other => other,
+    };
+
+    match step {
         Step::Keep => tcp_slab.put(slot, conn),
         Step::Reschedule => {
+            conn.in_resched = true;
             tcp_slab.put(slot, conn);
             resched_q.push_back((slot, epoch));
         }
-        Step::Close => {
+        Step::Close | Step::StandbyRetry => {
             conn.close(pipe_pool, metrics);
             tcp_slab.free.push(slot);
             metrics.tcp_active.add(-1);
@@ -467,25 +672,28 @@ fn handle_udp_packet(
     payload: &[u8],
     pkt_scratch: &mut [u8],
     cfg: &EngineConfig,
+    sync_state: &SyncState,
     udp_slab: &mut GenSlab<UdpSession>,
-    udp_by_client: &mut HashMap<SocketAddr, (u32, u32)>,
+    udp_by_client: &mut HashMap<(SocketAddr, bool, bool), (u32, u32)>,
     metrics: &Metrics,
     now_sec: u64,
 ) {
-    if let Some(&(slot, epoch)) = udp_by_client.get(&client_addr) {
+    let direct = cfg.upstream.is_none()
+        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
+    let direct_is_v6 = direct && orig_dst.is_ipv6();
+    let sess_key = (client_addr, direct, direct_is_v6);
+
+    if let Some(&(slot, epoch)) = udp_by_client.get(&sess_key) {
         if let Some(sess) = udp_slab.get_mut(slot, epoch) {
             sess.send_client_packet(orig_dst, payload, pkt_scratch, metrics, now_sec);
             return;
         }
-        udp_by_client.remove(&client_addr);
+        udp_by_client.remove(&sess_key);
     }
-
-    let direct = cfg.upstream.is_none()
-        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
 
     let (slot, epoch) = udp_slab.allocate();
     let mut sess = if direct {
-        let Ok(relay_fd) = sys::create_udp_socket(orig_dst.is_ipv6(), 0) else {
+        let Ok(relay_fd) = sys::create_udp_socket(direct_is_v6, 0) else {
             udp_slab.free.push(slot);
             return;
         };
@@ -494,7 +702,7 @@ fn handle_udp_packet(
             udp_slab.free.push(slot);
             return;
         }
-        UdpSession::new_direct(client_addr, relay_fd, now_sec)
+        UdpSession::new_direct(client_addr, direct_is_v6, relay_fd, now_sec)
     } else {
         let up = cfg.upstream.as_ref().unwrap();
         let Ok((ctrl_fd, connected_now)) = sys::connect_nonblocking(up.addr) else {
@@ -508,14 +716,15 @@ fn handle_udp_packet(
             udp_slab.free.push(slot);
             return;
         };
-        let mut s = UdpSession::new_socks5(
-            client_addr,
-            ctrl_fd,
-            relay_fd,
-            connected_now,
-            up,
-            now_sec,
-        );
+        let mut s = if cfg.octolink_enabled && sync_state.octolink_ready() {
+            let (dna, rflags) = octolink::classify_udp_dna(orig_dst, payload.len());
+            if dna == TrafficDna::Realtime {
+                metrics.dna_realtime.inc(1);
+            }
+            UdpSession::new_octolink(client_addr, ctrl_fd, relay_fd, connected_now, up, dna, rflags, now_sec)
+        } else {
+            UdpSession::new_socks5(client_addr, ctrl_fd, relay_fd, connected_now, up, now_sec)
+        };
         let want_ctrl = s.desired_ctrl_events();
         if sys::epoll_add(epfd, ctrl_fd, want_ctrl, make_token(KIND_UDP_CTRL, epoch, slot)).is_err()
             || sys::epoll_add(epfd, relay_fd, EPOLLIN, make_token(KIND_UDP_RELAY, epoch, slot)).is_err()
@@ -530,7 +739,7 @@ fn handle_udp_packet(
 
     sess.send_client_packet(orig_dst, payload, pkt_scratch, metrics, now_sec);
     udp_slab.put(slot, sess);
-    udp_by_client.insert(client_addr, (slot, epoch));
+    udp_by_client.insert(sess_key, (slot, epoch));
     metrics.udp_total.inc(1);
     metrics.udp_active.add(1);
 }
@@ -539,12 +748,13 @@ fn close_udp_slot(
     slot: u32,
     epoch: u32,
     udp_slab: &mut GenSlab<UdpSession>,
-    udp_by_client: &mut HashMap<SocketAddr, (u32, u32)>,
+    udp_by_client: &mut HashMap<(SocketAddr, bool, bool), (u32, u32)>,
     metrics: &Metrics,
 ) {
     if let Some(sess) = udp_slab.remove(slot, epoch) {
-        if udp_by_client.get(&sess.client_addr) == Some(&(slot, epoch)) {
-            udp_by_client.remove(&sess.client_addr);
+        let sess_key = (sess.client_addr, sess.direct, sess.direct_is_v6);
+        if udp_by_client.get(&sess_key) == Some(&(slot, epoch)) {
+            udp_by_client.remove(&sess_key);
         }
         sess.close();
         metrics.udp_active.add(-1);
@@ -557,7 +767,7 @@ fn sweep_idle(
     cfg: &EngineConfig,
     tcp_slab: &mut GenSlab<TcpConn>,
     udp_slab: &mut GenSlab<UdpSession>,
-    udp_by_client: &mut HashMap<SocketAddr, (u32, u32)>,
+    udp_by_client: &mut HashMap<(SocketAddr, bool, bool), (u32, u32)>,
     pipe_pool: &mut PipePool,
     metrics: &Metrics,
 ) {

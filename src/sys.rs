@@ -39,6 +39,7 @@ pub const IP_ORIGDSTADDR: i32 = 20;
 pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV6_RECVORIGDSTADDR: i32 = 74;
 pub const IPV6_ORIGDSTADDR: i32 = 74;
+pub const IPV6_TRANSPARENT: i32 = 75;
 
 pub const TCP_NODELAY: i32 = 1;
 pub const TCP_MAXSEG: i32 = 2;
@@ -55,6 +56,7 @@ pub const SPLICE_F_MOVE: u32 = 1;
 pub const SPLICE_F_NONBLOCK: u32 = 2;
 pub const SPLICE_F_MORE: u32 = 4;
 
+pub const MSG_PEEK: i32 = 0x02;
 pub const MSG_NOSIGNAL: i32 = 0x4000;
 pub const MSG_DONTWAIT: i32 = 0x40;
 
@@ -122,7 +124,7 @@ pub struct SockAddrIn6 {
     pub sin6_scope_id: u32,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct SockAddrStorage {
     pub ss_family: u16,
@@ -291,6 +293,11 @@ pub fn set_tcp_quickack(fd: i32) {
     let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_QUICKACK, 1);
 }
 
+#[inline]
+pub fn set_tcp_notsent_lowat(fd: i32, bytes: i32) {
+    let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, bytes);
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientTcpTuning {
     pub notsent_lowat: u32,
@@ -445,6 +452,19 @@ pub fn recv_nonblock(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
 }
 
 #[inline]
+pub fn recv_peek_nonblock(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let n = unsafe {
+        recv(
+            fd,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len(),
+            MSG_PEEK | MSG_DONTWAIT,
+        )
+    };
+    if n >= 0 { Ok(n as usize) } else { Err(errno()) }
+}
+
+#[inline]
 pub fn send_nonblock(fd: i32, buf: &[u8]) -> Result<usize, i32> {
     let n = unsafe {
         send(
@@ -539,8 +559,11 @@ pub fn create_tproxy_tcp_listener(
         }
         if addr.is_ipv6() {
             let _ = setsockopt_i32(fd, SOL_IPV6, IPV6_V6ONLY, 0);
+            setsockopt_i32(fd, SOL_IPV6, IPV6_TRANSPARENT, 1)?;
+            let _ = setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1);
+        } else {
+            setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
         }
-        setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
         // Set TCP_NODELAY + SO_KEEPALIVE + Split-Brain client TCP tuning ONCE on listener
         tune_tcp_socket(fd);
         client_tcp.apply_to_listener(fd);
@@ -577,10 +600,14 @@ pub fn create_tproxy_udp_socket(
         }
         if addr.is_ipv6() {
             let _ = setsockopt_i32(fd, SOL_IPV6, IPV6_V6ONLY, 0);
+            setsockopt_i32(fd, SOL_IPV6, IPV6_TRANSPARENT, 1)?;
             let _ = setsockopt_i32(fd, SOL_IPV6, IPV6_RECVORIGDSTADDR, 1);
+            let _ = setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1);
+            let _ = setsockopt_i32(fd, SOL_IP, IP_RECVORIGDSTADDR, 1);
+        } else {
+            setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
+            setsockopt_i32(fd, SOL_IP, IP_RECVORIGDSTADDR, 1)?;
         }
-        setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
-        setsockopt_i32(fd, SOL_IP, IP_RECVORIGDSTADDR, 1)?;
         let _ = setsockopt_i32(fd, SOL_SOCKET, SO_RCVBUF, buf_size as i32);
         let _ = setsockopt_i32(fd, SOL_SOCKET, SO_SNDBUF, buf_size as i32);
         let (raw, len) = to_raw_sockaddr(addr);
@@ -652,7 +679,7 @@ pub fn connect_nonblocking(addr: SocketAddr) -> Result<(i32, bool), i32> {
         Ok((fd, true))
     } else {
         let e = errno();
-        if e == EINPROGRESS {
+        if e == EINPROGRESS || e == EINTR {
             Ok((fd, false))
         } else {
             close_fd(fd);
@@ -766,7 +793,11 @@ pub fn create_transparent_udp_reply_socket(spoof_src: SocketAddr) -> Result<i32,
     let setup = || -> Result<(), i32> {
         setsockopt_i32(fd, SOL_SOCKET, SO_REUSEADDR, 1)?;
         setsockopt_i32(fd, SOL_SOCKET, SO_REUSEPORT, 1)?;
-        setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
+        if spoof_src.is_ipv6() {
+            setsockopt_i32(fd, SOL_IPV6, IPV6_TRANSPARENT, 1)?;
+        } else {
+            setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
+        }
         let (raw, len) = to_raw_sockaddr(spoof_src);
         if unsafe { bind(fd, (&raw as *const SockAddrStorage).cast::<c_void>(), len) } != 0 {
             return Err(errno());
@@ -832,6 +863,8 @@ mod tests {
         assert_eq!(size_of::<EpollEvent>(), 12);
         assert_eq!(size_of::<SockAddrIn>(), 16);
         assert_eq!(size_of::<SockAddrIn6>(), 28);
+        assert_eq!(size_of::<SockAddrStorage>(), 128);
+        assert!(std::mem::align_of::<SockAddrStorage>() >= 8);
         assert_eq!(size_of::<MsgHdr>(), 56);
         assert_eq!(size_of::<CMsgHdr>(), 16);
     }

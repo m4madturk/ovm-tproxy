@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::config::Socks5Upstream;
 use crate::metrics::Metrics;
+use crate::octolink::{self, TrafficDna};
 use crate::socks5;
 use crate::sys::{self, EAGAIN, EINTR, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 
@@ -67,6 +68,8 @@ impl Drop for UdpReplyCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpState {
     ConnectingCtrl,
+    OctoLinkWrite,
+    OctoLinkReplyRead,
     SocksGreetingWrite,
     SocksGreetingRead,
     SocksAuthWrite,
@@ -79,6 +82,10 @@ pub enum UdpState {
 pub struct UdpSession {
     pub client_addr: SocketAddr,
     pub direct: bool,
+    pub direct_is_v6: bool,
+    pub is_octolink: bool,
+    pub dna_lane: TrafficDna,
+    pub req_flags: u8,
     pub ctrl_fd: i32,          // -1 when direct
     pub ctrl_events: u32,
     pub relay_fd: i32,         // upstream UDP socket
@@ -87,7 +94,7 @@ pub struct UdpSession {
     pub dns_only: bool,
     pub last_activity_sec: u64,
     pending: VecDeque<(SocketAddr, Vec<u8>)>,
-    hs_buf: [u8; 520],
+    hs_buf: [u8; 560],
     hs_pos: usize,
     hs_len: usize,
 }
@@ -95,12 +102,17 @@ pub struct UdpSession {
 impl UdpSession {
     pub fn new_direct(
         client_addr: SocketAddr,
+        direct_is_v6: bool,
         relay_fd: i32,
         now_sec: u64,
     ) -> Self {
         Self {
             client_addr,
             direct: true,
+            direct_is_v6,
+            is_octolink: false,
+            dna_lane: TrafficDna::Auto,
+            req_flags: 0,
             ctrl_fd: -1,
             ctrl_events: 0,
             relay_fd,
@@ -109,10 +121,64 @@ impl UdpSession {
             dns_only: true,
             last_activity_sec: now_sec,
             pending: VecDeque::new(),
-            hs_buf: [0u8; 520],
+            hs_buf: [0u8; 560],
             hs_pos: 0,
             hs_len: 0,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_octolink(
+        client_addr: SocketAddr,
+        ctrl_fd: i32,
+        relay_fd: i32,
+        connected_immediately: bool,
+        upstream: &Socks5Upstream,
+        dna_lane: TrafficDna,
+        req_flags: u8,
+        now_sec: u64,
+    ) -> Self {
+        let mut s = Self {
+            client_addr,
+            direct: false,
+            direct_is_v6: false,
+            is_octolink: true,
+            dna_lane,
+            req_flags,
+            ctrl_fd,
+            ctrl_events: 0,
+            relay_fd,
+            relay_addr: None,
+            state: if connected_immediately {
+                UdpState::OctoLinkWrite
+            } else {
+                UdpState::ConnectingCtrl
+            },
+            dns_only: true,
+            last_activity_sec: now_sec,
+            pending: VecDeque::with_capacity(4),
+            hs_buf: [0u8; 560],
+            hs_pos: 0,
+            hs_len: 0,
+        };
+        if s.state == UdpState::OctoLinkWrite {
+            s.encode_octolink_assoc(upstream);
+        }
+        s
+    }
+
+    fn encode_octolink_assoc(&mut self, upstream: &Socks5Upstream) {
+        let mut off = octolink::encode_ol_preamble(upstream, false, &mut self.hs_buf).unwrap_or(0);
+        let zero = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        off += octolink::encode_ol_request(
+            socks5::CMD_UDP_ASSOCIATE,
+            self.dna_lane,
+            self.req_flags,
+            zero,
+            &mut self.hs_buf[off..],
+        );
+        self.hs_pos = 0;
+        self.hs_len = off;
     }
 
     pub fn new_socks5(
@@ -126,6 +192,10 @@ impl UdpSession {
         let mut s = Self {
             client_addr,
             direct: false,
+            direct_is_v6: false,
+            is_octolink: false,
+            dna_lane: TrafficDna::Auto,
+            req_flags: 0,
             ctrl_fd,
             ctrl_events: 0,
             relay_fd,
@@ -138,7 +208,7 @@ impl UdpSession {
             dns_only: true,
             last_activity_sec: now_sec,
             pending: VecDeque::with_capacity(4),
-            hs_buf: [0u8; 520],
+            hs_buf: [0u8; 560],
             hs_pos: 0,
             hs_len: 0,
         };
@@ -152,10 +222,12 @@ impl UdpSession {
     pub fn desired_ctrl_events(&self) -> u32 {
         match self.state {
             UdpState::ConnectingCtrl
+            | UdpState::OctoLinkWrite
             | UdpState::SocksGreetingWrite
             | UdpState::SocksAuthWrite
             | UdpState::SocksAssocWrite => EPOLLOUT,
-            UdpState::SocksGreetingRead
+            UdpState::OctoLinkReplyRead
+            | UdpState::SocksGreetingRead
             | UdpState::SocksAuthRead
             | UdpState::SocksAssocRead
             | UdpState::Active => EPOLLIN | EPOLLRDHUP,
@@ -255,9 +327,61 @@ impl UdpSession {
                         metrics.socks_errors.inc(1);
                         return false;
                     }
-                    self.hs_len = socks5::encode_greeting(upstream.username.is_some(), &mut self.hs_buf);
+                    if self.is_octolink {
+                        self.encode_octolink_assoc(upstream);
+                        self.state = UdpState::OctoLinkWrite;
+                    } else {
+                        self.hs_len = socks5::encode_greeting(upstream.username.is_some(), &mut self.hs_buf);
+                        self.hs_pos = 0;
+                        self.state = UdpState::SocksGreetingWrite;
+                    }
+                }
+                UdpState::OctoLinkWrite => {
+                    if !self.flush_ctrl(metrics) {
+                        return false;
+                    }
+                    if self.hs_pos < self.hs_len {
+                        return true;
+                    }
                     self.hs_pos = 0;
-                    self.state = UdpState::SocksGreetingWrite;
+                    self.hs_len = 3;
+                    self.state = UdpState::OctoLinkReplyRead;
+                }
+                UdpState::OctoLinkReplyRead => {
+                    if !self.read_ctrl(metrics) {
+                        return false;
+                    }
+                    if self.hs_pos < self.hs_len {
+                        return true;
+                    }
+                    match octolink::ol_udp_reply_len(&self.hs_buf[..self.hs_pos]) {
+                        Ok(None) => return true,
+                        Ok(Some(total)) => {
+                            if self.hs_pos < total {
+                                self.hs_len = total;
+                            } else {
+                                match octolink::parse_ol_udp_reply(&self.hs_buf[..total], upstream.addr.ip()) {
+                                    Ok(relay) if relay.port() != 0 => {
+                                        self.relay_addr = Some(relay);
+                                        self.state = UdpState::Active;
+                                        metrics.octolink_conns.inc(1);
+                                        while let Some((dst, data)) = self.pending.pop_front() {
+                                            self.send_now(dst, &data, pkt_scratch, metrics);
+                                        }
+                                        return true;
+                                    }
+                                    _ => {
+                                        metrics.socks_errors.inc(1);
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        Err(()) => {
+                            metrics.socks_errors.inc(1);
+                            return false;
+                        }
+                    }
                 }
                 UdpState::SocksGreetingWrite => {
                     if !self.flush_ctrl(metrics) {

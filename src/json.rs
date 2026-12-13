@@ -53,10 +53,13 @@ impl Value {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 pub fn parse(input: &str) -> Result<Value, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     let v = p.parse_value()?;
@@ -70,6 +73,7 @@ pub fn parse(input: &str) -> Result<Value, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -118,11 +122,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         self.skip_ws();
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Object(map));
         }
         loop {
@@ -144,15 +153,21 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
             }
         }
+        self.depth -= 1;
         Ok(Value::Object(map))
     }
 
     fn parse_array(&mut self) -> Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         self.skip_ws();
         let mut arr = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Value::Array(arr));
         }
         loop {
@@ -164,6 +179,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
             }
         }
+        self.depth -= 1;
         Ok(Value::Array(arr))
     }
 
@@ -191,14 +207,30 @@ impl<'a> Parser<'a> {
                     _ => return Err(format!("invalid escape at byte {}", self.pos)),
                 },
                 0x00..=0x1f => return Err(format!("control char in string at {}", self.pos)),
+                0x20..=0x7f => out.push(b as char),
                 _ => {
-                    // Handle valid UTF-8 sequences directly
+                    // O(1) UTF-8 multi-byte codepoint decode
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    let clen = if b < 0xC2 {
+                        return Err(format!("invalid utf-8 lead byte at {}", start));
+                    } else if b < 0xE0 {
+                        2
+                    } else if b < 0xF0 {
+                        3
+                    } else if b <= 0xF4 {
+                        4
+                    } else {
+                        return Err(format!("invalid utf-8 lead byte at {}", start));
+                    };
+                    let slice = self
+                        .bytes
+                        .get(start..start + clen)
+                        .ok_or_else(|| format!("truncated utf-8 at {}", start))?;
+                    let s = std::str::from_utf8(slice)
                         .map_err(|_| format!("invalid utf-8 at {}", start))?;
-                    let ch = rest.chars().next().unwrap();
+                    let ch = s.chars().next().unwrap();
                     out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    self.pos = start + clen;
                 }
             }
         }

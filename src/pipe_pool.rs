@@ -25,15 +25,46 @@ impl Pipe {
 pub struct PipePool {
     free: Vec<Pipe>,
     max_cached: usize,
+    warm_floor: usize,
     pipe_size: usize,
 }
 
 impl PipePool {
-    pub fn new(max_cached: usize, pipe_size: usize) -> Self {
-        Self {
+    pub fn new(max_cached: usize, warm_floor: usize, pipe_size: usize) -> Self {
+        let wf = warm_floor.min(max_cached);
+        let mut pool = Self {
             free: Vec::with_capacity(max_cached),
             max_cached,
+            warm_floor: wf,
             pipe_size,
+        };
+        // Pre-warm initial floor of zero-copy 512 KB kernel pipes at startup
+        for _ in 0..wf {
+            match sys::create_pipe(pipe_size) {
+                Ok((rd, wr)) => pool.free.push(Pipe { rd, wr }),
+                Err(_) => break,
+            }
+        }
+        pool
+    }
+
+    #[inline]
+    pub fn cached_len(&self) -> usize {
+        self.free.len()
+    }
+
+    /// Gently top up warm pipe floor (called once per second per worker — zero hot-path latency).
+    #[inline]
+    pub fn replenish_step(&mut self, max_create: usize) {
+        let mut created = 0usize;
+        while self.free.len() < self.warm_floor && created < max_create {
+            match sys::create_pipe(self.pipe_size) {
+                Ok((rd, wr)) => {
+                    self.free.push(Pipe { rd, wr });
+                    created += 1;
+                }
+                Err(_) => break,
+            }
         }
     }
 

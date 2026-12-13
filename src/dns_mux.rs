@@ -15,12 +15,15 @@
 //!      - Cache misses remap the 16-bit DNS TXID (`[5-bit salt | 11-bit slot]`) over ONE already-open
 //!        SOCKS5 UDP ASSOCIATE socket using 0-RTT pipelined handshake and auto-reconnect on EOF.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 
 use crate::config::Socks5Upstream;
+use crate::dns_cache::{self, CacheHit, SharedDnsCache};
 use crate::metrics::Metrics;
+use crate::octosync::SyncState;
 use crate::socks5;
 use crate::sys::{self, EAGAIN, EINTR, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use crate::udp_relay::UdpReplyCache;
@@ -29,12 +32,11 @@ const PENDING_SLOTS: usize = 2048; // 11-bit slot index
 const PENDING_MASK: usize = PENDING_SLOTS - 1;
 const PENDING_TIMEOUT_SEC: u64 = 8;
 const MAX_QUEUED_QUERIES: usize = 64;
-const MAX_CACHE_ENTRIES: usize = 2048;
-const MIN_CACHE_TTL_SEC: u32 = 15;
+const MIN_CACHE_TTL_SEC: u32 = 30;
 const MAX_CACHE_TTL_SEC: u32 = 300;
 const MAX_NODATA_TTL_SEC: u32 = 30;
 const MAX_DNS_WIRE_LEN: usize = 1400;
-const MAX_TTL_OFFSETS: usize = 32;
+pub const MAX_TTL_OFFSETS: usize = 32;
 
 /// Zero-heap-allocation DNS cache lookup key.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +44,7 @@ pub struct DnsKey {
     pub qtype: u16,
     pub qclass: u16,
     pub do_bit: bool,
+    pub edns: bool,
     pub name_len: u8,
     pub name: [u8; 255],
 }
@@ -52,6 +55,7 @@ impl PartialEq for DnsKey {
         self.qtype == other.qtype
             && self.qclass == other.qclass
             && self.do_bit == other.do_bit
+            && self.edns == other.edns
             && self.name_len == other.name_len
             && self.name[..self.name_len as usize] == other.name[..other.name_len as usize]
     }
@@ -65,17 +69,9 @@ impl Hash for DnsKey {
         self.qtype.hash(state);
         self.qclass.hash(state);
         self.do_bit.hash(state);
+        self.edns.hash(state);
         self.name[..self.name_len as usize].hash(state);
     }
-}
-
-struct CachedDns {
-    wire: Vec<u8>,
-    ttl_offsets: [u16; MAX_TTL_OFFSETS],
-    ttl_count: u8,
-    stored_at_sec: u64,
-    expires_at_sec: u64,
-    last_used_seq: u64,
 }
 
 struct PendingDns {
@@ -83,8 +79,13 @@ struct PendingDns {
     orig_dst: SocketAddr,
     orig_txid: u16,
     salt: u8,
+    qtype: u16,
+    qclass: u16,
+    qname_len: u8,
+    qname_lower: [u8; 255],
     cache_key: Option<DnsKey>,
     sent_at_sec: u64,
+    silent_refresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,11 @@ enum MuxState {
 
 pub struct ParsedQuery {
     pub txid: u16,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub q_end: usize,
+    pub qname_len: u8,
+    pub qname_lower: [u8; 255],
     pub cache_key: Option<DnsKey>,
 }
 
@@ -133,6 +139,7 @@ pub fn parse_dns_query(pkt: &[u8]) -> Option<ParsedQuery> {
         qtype: 0,
         qclass: 0,
         do_bit: false,
+        edns: false,
         name_len: 0,
         name: [0u8; 255],
     };
@@ -171,6 +178,7 @@ pub fn parse_dns_query(pkt: &[u8]) -> Option<ParsedQuery> {
     key.qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
     key.qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
     pos += 4;
+    let q_end = pos;
 
     // Cacheability check: RD=1, CD=0, AN=0, NS=0, AR<=1, standard IN class, no ECS option
     let mut cacheable = rd && !cd && ancount == 0 && nscount == 0 && arcount <= 1 && key.qclass == 1;
@@ -190,6 +198,7 @@ pub fn parse_dns_query(pkt: &[u8]) -> Option<ParsedQuery> {
             if rr_type != 41 || pos + 11 + rdlen > pkt.len() {
                 cacheable = false;
             } else {
+                key.edns = true;
                 key.do_bit = (edns_flags & 0x8000) != 0;
                 // Walk EDNS options; refuse caching if EDNS Client Subnet (code 8) is present
                 let mut opos = pos + 11;
@@ -209,8 +218,95 @@ pub fn parse_dns_query(pkt: &[u8]) -> Option<ParsedQuery> {
 
     Some(ParsedQuery {
         txid,
+        qtype: key.qtype,
+        qclass: key.qclass,
+        q_end,
+        qname_len: key.name_len,
+        qname_lower: key.name,
         cache_key: if cacheable { Some(key) } else { None },
     })
+}
+
+/// If a DNS message has `QDCOUNT == 1` with an uncompressed QNAME starting at byte 12,
+/// returns the end offset of the Question section (`QNAME + QTYPE + QCLASS`).
+pub fn question_end_uncompressed(pkt: &[u8]) -> Option<usize> {
+    if pkt.len() < 17 {
+        return None;
+    }
+    if u16::from_be_bytes([pkt[4], pkt[5]]) != 1 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut steps = 0usize;
+    while pos < pkt.len() && steps < 128 {
+        let len = pkt[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            return if pos + 4 <= pkt.len() {
+                Some(pos + 4)
+            } else {
+                None
+            };
+        }
+        if (len & 0xC0) != 0 || len > 63 || pos + len > pkt.len() {
+            return None;
+        }
+        pos += len;
+        steps += 1;
+    }
+    None
+}
+
+/// Strict RFC 5452 anti-poisoning check: verify that a DNS response's header (`QR=1, QD=1`)
+/// and Question section (`QNAME` case-insensitive, `QTYPE`, `QCLASS`) match the in-flight query.
+pub fn response_matches_question(
+    pkt: &[u8],
+    expected_qname_lower: &[u8],
+    expected_qtype: u16,
+    expected_qclass: u16,
+) -> bool {
+    if pkt.len() < 17 || expected_qname_lower.is_empty() {
+        return false;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 {
+        return false; // QR must be 1 (response)
+    }
+    if u16::from_be_bytes([pkt[4], pkt[5]]) != 1 {
+        return false; // QDCOUNT must be 1
+    }
+    let mut pos = 12usize;
+    let mut epos = 0usize;
+    loop {
+        if pos >= pkt.len() || epos >= expected_qname_lower.len() {
+            return false;
+        }
+        let len = pkt[pos] as usize;
+        if (len & 0xC0) != 0 || len > 63 || len != expected_qname_lower[epos] as usize {
+            return false;
+        }
+        pos += 1;
+        epos += 1;
+        if len == 0 {
+            break;
+        }
+        if pos + len > pkt.len() || epos + len > expected_qname_lower.len() {
+            return false;
+        }
+        for i in 0..len {
+            if pkt[pos + i].to_ascii_lowercase() != expected_qname_lower[epos + i] {
+                return false;
+            }
+        }
+        pos += len;
+        epos += len;
+    }
+    if epos != expected_qname_lower.len() || pos + 4 > pkt.len() {
+        return false;
+    }
+    let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+    let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
+    qtype == expected_qtype && qclass == expected_qclass
 }
 
 /// Skip a DNS name (handling RFC 1035 compression pointers safely with bounded steps).
@@ -237,8 +333,8 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
-/// Validate a DNS wire response and extract `(effective_ttl_sec, ttl_offsets, ttl_count)`.
-fn inspect_dns_response(pkt: &[u8]) -> Option<(u32, [u16; MAX_TTL_OFFSETS], u8)> {
+/// Validate a DNS wire response and extract `(effective_ttl_sec, ttl_offsets, ttl_count, has_opt)`.
+pub fn inspect_dns_response(pkt: &[u8]) -> Option<(u32, [u16; MAX_TTL_OFFSETS], u8, bool)> {
     if pkt.len() < 12 || pkt.len() > MAX_DNS_WIRE_LEN {
         return None;
     }
@@ -268,6 +364,7 @@ fn inspect_dns_response(pkt: &[u8]) -> Option<(u32, [u16; MAX_TTL_OFFSETS], u8)>
     let mut ttl_offsets = [0u16; MAX_TTL_OFFSETS];
     let mut ttl_count = 0usize;
     let mut min_ttl = u32::MAX;
+    let mut has_opt = false;
     let total_rrs = ancount + nscount + arcount;
 
     for idx in 0..total_rrs {
@@ -290,7 +387,9 @@ fn inspect_dns_response(pkt: &[u8]) -> Option<(u32, [u16; MAX_TTL_OFFSETS], u8)>
         }
 
         // Skip OPT (41) pseudo-RR whose TTL field actually encodes EDNS flags!
-        if rr_type != 41 {
+        if rr_type == 41 {
+            has_opt = true;
+        } else {
             if idx < ancount + nscount {
                 min_ttl = min_ttl.min(ttl);
             }
@@ -310,12 +409,12 @@ fn inspect_dns_response(pkt: &[u8]) -> Option<(u32, [u16; MAX_TTL_OFFSETS], u8)>
     } else {
         min_ttl.clamp(MIN_CACHE_TTL_SEC, MAX_NODATA_TTL_SEC)
     };
-    Some((effective_ttl, ttl_offsets, ttl_count as u8))
+    Some((effective_ttl, ttl_offsets, ttl_count as u8, has_opt))
 }
 
 pub struct DnsMux {
-    cache: HashMap<DnsKey, CachedDns>,
-    cache_seq: u64,
+    shared_cache: Arc<SharedDnsCache>,
+    sync_state: Arc<SyncState>,
     pending: Vec<Option<PendingDns>>,
     next_slot: usize,
     salt_counter: u8,
@@ -335,14 +434,19 @@ pub struct DnsMux {
 }
 
 impl DnsMux {
-    pub fn new(ctrl_tok: u64, relay_tok: u64) -> Self {
+    pub fn new(
+        ctrl_tok: u64,
+        relay_tok: u64,
+        shared_cache: Arc<SharedDnsCache>,
+        sync_state: Arc<SyncState>,
+    ) -> Self {
         let mut pending = Vec::with_capacity(PENDING_SLOTS);
         for _ in 0..PENDING_SLOTS {
             pending.push(None);
         }
         Self {
-            cache: HashMap::with_capacity(512),
-            cache_seq: 0,
+            shared_cache,
+            sync_state,
             pending,
             next_slot: 0,
             salt_counter: 1,
@@ -363,8 +467,7 @@ impl DnsMux {
     }
 
     /// Handle an inbound client DNS query (UDP:53).
-    /// Returns `true` if handled (cache hit OR forwarded via persistent mux),
-    /// or `false` if caller should fall back to a dedicated per-client `UdpSession`.
+    /// Returns `true` if handled (Edge NODATA fast-synth, 131K Shared SWR cache hit, OR muxed upstream).
     #[allow(clippy::too_many_arguments)]
     pub fn handle_query(
         &mut self,
@@ -374,6 +477,7 @@ impl DnsMux {
         payload: &[u8],
         upstream: &Socks5Upstream,
         enable_cache: bool,
+        reject_udp_443: bool,
         reply_cache: &mut UdpReplyCache,
         pkt_scratch: &mut [u8],
         metrics: &Metrics,
@@ -383,21 +487,74 @@ impl DnsMux {
             return false;
         };
 
-        // 1. Fast-Path: Zero-alloc in-memory TTL DNS cache lookup!
+        // 0. Instant <30µs Edge-local RFC 2308/8020 NODATA SOA for AAAA (IPv4-only GRE) & HTTPS/SVCB (QUIC off)!
+        let block_svcb = reject_udp_443 || self.sync_state.block_quic();
+        let synth_nodata = (parsed.qtype == 28 && self.sync_state.ipv4_only())
+            || (block_svcb && (parsed.qtype == 65 || parsed.qtype == 64));
+        if enable_cache && synth_nodata {
+            if let Some(rlen) = dns_cache::build_dns_nodata_soa_reply(payload, parsed.q_end, 120, pkt_scratch) {
+                if let Some(reply_fd) = reply_cache.get_or_create(orig_dst) {
+                    if sys::sendto_addr(reply_fd, &pkt_scratch[..rlen], client_addr).is_ok() {
+                        metrics.dns_nodata_fast.inc(1);
+                        metrics.dns_cache_hits.inc(1);
+                        metrics.bytes_c2u.inc(payload.len() as u64);
+                        metrics.bytes_u2c.inc(rlen as u64);
+                        metrics.copied_bytes.inc((payload.len() + rlen) as u64);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 1. Fast-Path: 64-Shard 131K Fleet-Synced Optimistic SWR DNS Cache (~30µs, ZERO LAN packets!)
         if enable_cache {
             if let Some(ref key) = parsed.cache_key {
-                if self.try_serve_cached(
+                if let Some(hit) = self.shared_cache.lookup_into(
                     key,
+                    payload,
                     parsed.txid,
-                    client_addr,
-                    orig_dst,
-                    payload.len(),
-                    reply_cache,
-                    pkt_scratch,
-                    metrics,
+                    parsed.q_end,
                     now_sec,
+                    pkt_scratch,
                 ) {
-                    return true;
+                    let (n, is_stale, need_refresh, first_a) = match hit {
+                        CacheHit::Fresh { len, first_a } => (len, false, false, first_a),
+                        CacheHit::Stale { len, need_refresh, first_a } => (len, true, need_refresh, first_a),
+                    };
+                    if let Some(reply_fd) = reply_cache.get_or_create(orig_dst) {
+                        if sys::sendto_addr(reply_fd, &pkt_scratch[..n], client_addr).is_ok() {
+                            if is_stale {
+                                metrics.dns_stale_hits.inc(1);
+                            } else {
+                                metrics.dns_cache_hits.inc(1);
+                            }
+                            metrics.bytes_c2u.inc(payload.len() as u64);
+                            metrics.bytes_u2c.inc(n as u64);
+                            metrics.copied_bytes.inc((payload.len() + n) as u64);
+                            if self.sync_state.octolink_ready() {
+                                if let Some(ip) = first_a {
+                                    self.shared_cache.maybe_emit_prewarm(ip, now_sec);
+                                }
+                            }
+                            if need_refresh {
+                                // Fire ONE deduplicated silent background refresh while client already moves on!
+                                self.enqueue_upstream(
+                                    epfd,
+                                    client_addr,
+                                    orig_dst,
+                                    payload,
+                                    &parsed,
+                                    parsed.cache_key,
+                                    true,
+                                    upstream,
+                                    pkt_scratch,
+                                    metrics,
+                                    now_sec,
+                                );
+                            }
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -407,14 +564,45 @@ impl DnsMux {
             metrics.dns_cache_misses.inc(1);
         }
 
+        self.enqueue_upstream(
+            epfd,
+            client_addr,
+            orig_dst,
+            payload,
+            &parsed,
+            if enable_cache { parsed.cache_key } else { None },
+            false,
+            upstream,
+            pkt_scratch,
+            metrics,
+            now_sec,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_upstream(
+        &mut self,
+        epfd: i32,
+        client_addr: SocketAddr,
+        orig_dst: SocketAddr,
+        payload: &[u8],
+        parsed: &ParsedQuery,
+        cache_key: Option<DnsKey>,
+        silent_refresh: bool,
+        upstream: &Socks5Upstream,
+        pkt_scratch: &mut [u8],
+        metrics: &Metrics,
+        now_sec: u64,
+    ) -> bool {
         if self.state == MuxState::Disconnected {
-            // Avoid tight reconnect storm if upstream is temporarily offline
-            if now_sec == self.last_connect_attempt_sec && self.last_connect_attempt_sec > 0 {
-                // Still queue up to cap while waiting for next tick
-            }
             if !self.start_connect(epfd, upstream, metrics, now_sec) {
                 return false;
             }
+        }
+
+        // Backpressure check BEFORE allocating a pending slot so queued overflow falls back cleanly!
+        if self.state != MuxState::Active && self.queued.len() >= MAX_QUEUED_QUERIES {
+            return false;
         }
 
         let Some((slot, mux_txid, salt)) = self.alloc_pending_slot(now_sec) else {
@@ -426,13 +614,17 @@ impl DnsMux {
             orig_dst,
             orig_txid: parsed.txid,
             salt,
-            cache_key: if enable_cache { parsed.cache_key } else { None },
+            qtype: parsed.qtype,
+            qclass: parsed.qclass,
+            qname_len: parsed.qname_len,
+            qname_lower: parsed.qname_lower,
+            cache_key,
             sent_at_sec: now_sec,
+            silent_refresh,
         });
 
         metrics.dns_mux_queries.inc(1);
 
-        // Rewrite 2-byte TXID to mux_txid and send (or queue during ~0.5ms reconnect)
         let mut rewritten = [0u8; MAX_DNS_WIRE_LEN];
         rewritten[..payload.len()].copy_from_slice(payload);
         let tb = mux_txid.to_be_bytes();
@@ -441,77 +633,11 @@ impl DnsMux {
 
         if self.state == MuxState::Active {
             self.send_mux_packet(orig_dst, &rewritten[..payload.len()], pkt_scratch, metrics);
-        } else if self.queued.len() < MAX_QUEUED_QUERIES {
+        } else {
             self.queued
                 .push_back((orig_dst, rewritten[..payload.len()].to_vec()));
         }
         true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_serve_cached(
-        &mut self,
-        key: &DnsKey,
-        client_txid: u16,
-        client_addr: SocketAddr,
-        orig_dst: SocketAddr,
-        query_len: usize,
-        reply_cache: &mut UdpReplyCache,
-        pkt_scratch: &mut [u8],
-        metrics: &Metrics,
-        now_sec: u64,
-    ) -> bool {
-        self.cache_seq = self.cache_seq.wrapping_add(1);
-        let tick = self.cache_seq;
-
-        let expired = match self.cache.get(key) {
-            Some(e) => now_sec >= e.expires_at_sec,
-            None => return false,
-        };
-        if expired {
-            self.cache.remove(key);
-            return false;
-        }
-
-        let entry = self.cache.get_mut(key).unwrap();
-        entry.last_used_seq = tick;
-        let n = entry.wire.len();
-        if n > pkt_scratch.len() {
-            return false;
-        }
-        pkt_scratch[..n].copy_from_slice(&entry.wire);
-        let tb = client_txid.to_be_bytes();
-        pkt_scratch[0] = tb[0];
-        pkt_scratch[1] = tb[1];
-
-        // Decrement every Answer/Authority RR TTL accurately by elapsed seconds
-        let elapsed = now_sec.saturating_sub(entry.stored_at_sec) as u32;
-        if elapsed > 0 {
-            for i in 0..entry.ttl_count as usize {
-                let off = entry.ttl_offsets[i] as usize;
-                if off + 4 <= n {
-                    let orig_ttl = u32::from_be_bytes([
-                        pkt_scratch[off],
-                        pkt_scratch[off + 1],
-                        pkt_scratch[off + 2],
-                        pkt_scratch[off + 3],
-                    ]);
-                    let rem = orig_ttl.saturating_sub(elapsed).max(1);
-                    pkt_scratch[off..off + 4].copy_from_slice(&rem.to_be_bytes());
-                }
-            }
-        }
-
-        if let Some(reply_fd) = reply_cache.get_or_create(orig_dst) {
-            if sys::sendto_addr(reply_fd, &pkt_scratch[..n], client_addr).is_ok() {
-                metrics.dns_cache_hits.inc(1);
-                metrics.bytes_c2u.inc(query_len as u64);
-                metrics.bytes_u2c.inc(n as u64);
-                metrics.copied_bytes.inc((query_len + n) as u64);
-                return true;
-            }
-        }
-        false
     }
 
     fn alloc_pending_slot(&mut self, now_sec: u64) -> Option<(usize, u16, u8)> {
@@ -802,7 +928,7 @@ impl DnsMux {
         for _ in 0..64 {
             match sys::recvfrom_addr(self.relay_fd, pkt_scratch) {
                 Ok(Some((n, _src))) => {
-                    let Some((_remote_src, dns_slice)) = socks5::unpack_udp(&pkt_scratch[..n])
+                    let Some((remote_src, dns_slice)) = socks5::unpack_udp(&pkt_scratch[..n])
                     else {
                         continue;
                     };
@@ -814,10 +940,18 @@ impl DnsMux {
                     let slot = (rx_txid as usize) & PENDING_MASK;
                     let salt = (rx_txid >> 11) as u8;
 
+                    // Strict anti-poisoning match: TXID slot + salt + source IP:port + Question QNAME/QTYPE/QCLASS!
                     let matched = match &self.pending[slot] {
                         Some(p)
                             if p.salt == salt
-                                && now_sec.saturating_sub(p.sent_at_sec) <= PENDING_TIMEOUT_SEC =>
+                                && remote_src == p.orig_dst
+                                && now_sec.saturating_sub(p.sent_at_sec) <= PENDING_TIMEOUT_SEC
+                                && response_matches_question(
+                                    dns_slice,
+                                    &p.qname_lower[..p.qname_len as usize],
+                                    p.qtype,
+                                    p.qclass,
+                                ) =>
                         {
                             true
                         }
@@ -837,13 +971,38 @@ impl DnsMux {
                     let reply_bytes = &pkt_scratch[off..n];
 
                     if let Some(key) = p.cache_key {
-                        self.store_cache(key, reply_bytes, now_sec);
+                        if let Some((eff_ttl, ttl_offsets, ttl_count, has_opt)) =
+                            inspect_dns_response(reply_bytes)
+                        {
+                            // Never cache an EDNS OPT reply under a non-EDNS lookup key!
+                            if key.edns || !has_opt {
+                                let storm = self.sync_state.storm_mode();
+                                let pub_sync = self.sync_state.octolink_ready();
+                                self.shared_cache.insert_wire(
+                                    key,
+                                    reply_bytes,
+                                    eff_ttl,
+                                    ttl_offsets,
+                                    ttl_count,
+                                    now_sec,
+                                    storm,
+                                    pub_sync,
+                                );
+                                if pub_sync && key.qtype == 1 {
+                                    if let Some(ip) = dns_cache::extract_first_a_ip(reply_bytes) {
+                                        self.shared_cache.maybe_emit_prewarm(ip, now_sec);
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    if let Some(reply_fd) = reply_cache.get_or_create(p.orig_dst) {
-                        if sys::sendto_addr(reply_fd, reply_bytes, p.client_addr).is_ok() {
-                            metrics.bytes_u2c.inc(reply_bytes.len() as u64);
-                            metrics.copied_bytes.inc(reply_bytes.len() as u64);
+                    if !p.silent_refresh {
+                        if let Some(reply_fd) = reply_cache.get_or_create(p.orig_dst) {
+                            if sys::sendto_addr(reply_fd, reply_bytes, p.client_addr).is_ok() {
+                                metrics.bytes_u2c.inc(reply_bytes.len() as u64);
+                                metrics.copied_bytes.inc(reply_bytes.len() as u64);
+                            }
                         }
                     }
                 }
@@ -856,42 +1015,14 @@ impl DnsMux {
         }
     }
 
-    fn store_cache(&mut self, key: DnsKey, wire: &[u8], now_sec: u64) {
-        let Some((eff_ttl, ttl_offsets, ttl_count)) = inspect_dns_response(wire) else {
-            return;
-        };
-        self.cache_seq = self.cache_seq.wrapping_add(1);
-        let tick = self.cache_seq;
-
-        if self.cache.len() >= MAX_CACHE_ENTRIES && !self.cache.contains_key(&key) {
-            // Evict expired first, otherwise LRU entry
-            self.cache.retain(|_, v| now_sec < v.expires_at_sec);
-            if self.cache.len() >= MAX_CACHE_ENTRIES {
-                if let Some((&evict_k, _)) = self
-                    .cache
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_used_seq)
-                {
-                    self.cache.remove(&evict_k);
-                }
-            }
-        }
-
-        self.cache.insert(
-            key,
-            CachedDns {
-                wire: wire.to_vec(),
-                ttl_offsets,
-                ttl_count,
-                stored_at_sec: now_sec,
-                expires_at_sec: now_sec + eff_ttl as u64,
-                last_used_seq: tick,
-            },
-        );
-    }
-
     pub fn sweep(&mut self, now_sec: u64) {
-        self.cache.retain(|_, v| now_sec < v.expires_at_sec);
+        if self.state != MuxState::Disconnected
+            && self.state != MuxState::Active
+            && now_sec.saturating_sub(self.last_connect_attempt_sec) >= 5
+        {
+            self.reset();
+            return;
+        }
         for slot in &mut self.pending {
             if let Some(p) = slot.as_ref() {
                 if now_sec.saturating_sub(p.sent_at_sec) >= PENDING_TIMEOUT_SEC {
@@ -949,6 +1080,9 @@ impl DnsMux {
         self.ctrl_events = 0;
         self.relay_addr = None;
         self.queued.clear();
+        for slot in &mut self.pending {
+            *slot = None;
+        }
         self.state = MuxState::Disconnected;
     }
 }
@@ -995,10 +1129,17 @@ mod tests {
             0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 120, 0x00, 0x04,
             93, 184, 216, 34,
         ];
-        let (ttl, offs, cnt) = inspect_dns_response(&resp).unwrap();
+        let (ttl, offs, cnt, has_opt) = inspect_dns_response(&resp).unwrap();
         assert_eq!(ttl, 120);
         assert_eq!(cnt, 1);
         assert_eq!(offs[0], 35);
+        assert!(!has_opt);
+        // Question anti-poisoning validation
+        let qname_ex = [7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0];
+        assert!(response_matches_question(&resp, &qname_ex, 1, 1));
+        assert!(!response_matches_question(&resp, &qname_ex, 28, 1));
+        let qname_evil = [7, b'e', b'v', b'i', b'l', b'd', b'o', b'm', 3, b'c', b'o', b'm', 0];
+        assert!(!response_matches_question(&resp, &qname_evil, 1, 1));
         // Zero TTL should never be cached
         resp[38] = 0;
         assert!(inspect_dns_response(&resp).is_none());

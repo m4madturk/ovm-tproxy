@@ -39,6 +39,7 @@ pub struct EngineConfig {
     pub socks5_pipeline: bool,
     pub dns_mux: bool,
     pub dns_cache: bool,
+    pub octolink_enabled: bool,
     pub client_notsent_lowat: u32,
     pub client_quickack: bool,
     pub client_cc: Option<String>,
@@ -72,10 +73,14 @@ impl EngineConfig {
         let listen_ip: IpAddr = listen_ip_str
             .parse()
             .map_err(|e| format!("invalid listen IP '{}': {}", listen_ip_str, e))?;
-        let listen_port = tproxy
+        let listen_port_u64 = tproxy
             .get("listen_port")
             .and_then(Value::as_u64)
-            .ok_or_else(|| "missing tproxy listen_port".to_string())? as u16;
+            .ok_or_else(|| "missing tproxy listen_port".to_string())?;
+        if listen_port_u64 == 0 || listen_port_u64 > 65535 {
+            return Err(format!("invalid tproxy listen_port {}", listen_port_u64));
+        }
+        let listen_port = listen_port_u64 as u16;
 
         let udp_timeout_sec = tproxy
             .get("udp_timeout")
@@ -132,11 +137,14 @@ impl EngineConfig {
                     .get("server")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "socks outbound missing 'server'".to_string())?;
-                let port = chosen
+                let port_u64 = chosen
                     .get("server_port")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| "socks outbound missing 'server_port'".to_string())?
-                    as u16;
+                    .ok_or_else(|| "socks outbound missing 'server_port'".to_string())?;
+                if port_u64 == 0 || port_u64 > 65535 {
+                    return Err(format!("invalid socks server_port {}", port_u64));
+                }
+                let port = port_u64 as u16;
                 let ip: IpAddr = server
                     .parse()
                     .map_err(|e| format!("socks server must be IP ('{}'): {}", server, e))?;
@@ -149,6 +157,11 @@ impl EngineConfig {
                     .get("password")
                     .and_then(Value::as_str)
                     .map(String::from);
+                if username.as_deref().map_or(false, |u| u.len() > 255)
+                    || password.as_deref().map_or(false, |p| p.len() > 255)
+                {
+                    return Err("socks5 username/password exceeds 255 bytes".to_string());
+                }
                 Some(Socks5Upstream {
                     tag: final_tag.to_string(),
                     addr: SocketAddr::new(ip, port),
@@ -189,12 +202,13 @@ impl EngineConfig {
             reject_udp_443,
             metrics_addr,
             workers: cpus,
-            pipe_size: 256 * 1024,
+            pipe_size: 512 * 1024,
             udp_buf_size: 2 * 1024 * 1024,
             relay_mode: RelayMode::Auto,
             socks5_pipeline: true,
             dns_mux: true,
             dns_cache: true,
+            octolink_enabled: true,
             client_notsent_lowat: 65536,
             client_quickack: true,
             client_cc: None,
@@ -210,12 +224,14 @@ pub fn parse_duration_sec(s: &str) -> Result<u64, String> {
             .map_err(|_| format!("invalid duration '{}'", s))
     } else if let Some(v) = s.strip_suffix('m') {
         v.parse::<u64>()
-            .map(|m| m * 60)
-            .map_err(|_| format!("invalid duration '{}'", s))
+            .ok()
+            .and_then(|m| m.checked_mul(60))
+            .ok_or_else(|| format!("invalid duration '{}'", s))
     } else if let Some(v) = s.strip_suffix('h') {
         v.parse::<u64>()
-            .map(|h| h * 3600)
-            .map_err(|_| format!("invalid duration '{}'", s))
+            .ok()
+            .and_then(|h| h.checked_mul(3600))
+            .ok_or_else(|| format!("invalid duration '{}'", s))
     } else {
         s.parse::<u64>()
             .map_err(|_| format!("invalid duration '{}'", s))

@@ -123,11 +123,14 @@ pub fn reply_expected_len(buf: &[u8]) -> Result<Option<usize>, &'static str> {
 /// Extract BND.ADDR:BND.PORT from a complete SOCKS5 reply buffer.
 /// Substitutes `fallback_ip` when server returns unspecified `0.0.0.0` / `::`.
 pub fn parse_reply_bind_addr(buf: &[u8], fallback_ip: IpAddr) -> Result<SocketAddr, &'static str> {
-    if buf.len() < 10 {
+    if buf.len() < 5 {
         return Err("short socks5 reply");
     }
     match buf[3] {
         ATYP_V4 => {
+            if buf.len() < 10 {
+                return Err("short ipv4 socks5 reply");
+            }
             let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
             let port = u16::from_be_bytes([buf[8], buf[9]]);
             let final_ip = if ip.is_unspecified() {
@@ -147,6 +150,12 @@ pub fn parse_reply_bind_addr(buf: &[u8], fallback_ip: IpAddr) -> Result<SocketAd
             let port = u16::from_be_bytes([buf[20], buf[21]]);
             let final_ip = if ip.is_unspecified() {
                 fallback_ip
+            } else if let Some(mapped) = ip.to_ipv4_mapped() {
+                if mapped.is_unspecified() {
+                    fallback_ip
+                } else {
+                    IpAddr::V4(mapped)
+                }
             } else {
                 IpAddr::V6(ip)
             };
@@ -221,7 +230,12 @@ pub fn unpack_udp(pkt: &[u8]) -> Option<(SocketAddr, &[u8])> {
             oct.copy_from_slice(&pkt[4..20]);
             let ip = Ipv6Addr::from(oct);
             let port = u16::from_be_bytes([pkt[20], pkt[21]]);
-            Some((SocketAddr::new(IpAddr::V6(ip), port), &pkt[22..]))
+            let addr_ip = if let Some(mapped) = ip.to_ipv4_mapped() {
+                IpAddr::V4(mapped)
+            } else {
+                IpAddr::V6(ip)
+            };
+            Some((SocketAddr::new(addr_ip, port), &pkt[22..]))
         }
         _ => None,
     }
@@ -248,5 +262,23 @@ mod tests {
         assert_eq!(reply_expected_len(&rep4[..4]).unwrap(), Some(10));
         let addr = parse_reply_bind_addr(&rep4, "10.0.0.2".parse().unwrap()).unwrap();
         assert_eq!(addr, "10.0.0.2:1080".parse().unwrap());
+
+        // Short ATYP_DOMAIN reply (total 8 bytes < 10)
+        let rep_dom = [0x05, 0x00, 0x00, 0x03, 1, b'a', 0x04, 0x38];
+        assert_eq!(reply_expected_len(&rep_dom[..5]).unwrap(), Some(8));
+        let daddr = parse_reply_bind_addr(&rep_dom, "10.0.0.2".parse().unwrap()).unwrap();
+        assert_eq!(daddr, "10.0.0.2:1080".parse().unwrap());
+
+        // IPv4-mapped IPv6 UDP packet unwraps to V4
+        let mut v6_mapped = [0u8; 25];
+        v6_mapped[3] = ATYP_V6;
+        v6_mapped[14] = 0xFF;
+        v6_mapped[15] = 0xFF;
+        v6_mapped[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        v6_mapped[20..22].copy_from_slice(&53u16.to_be_bytes());
+        v6_mapped[22..25].copy_from_slice(b"abc");
+        let (src, pl) = unpack_udp(&v6_mapped).unwrap();
+        assert_eq!(src, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
+        assert_eq!(pl, b"abc");
     }
 }

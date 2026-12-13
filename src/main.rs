@@ -6,9 +6,12 @@
 //!   ovm-tproxy version
 
 mod config;
+mod dns_cache;
 mod dns_mux;
 mod json;
 mod metrics;
+mod octolink;
+mod octosync;
 mod pipe_pool;
 mod socks5;
 mod sys;
@@ -36,12 +39,17 @@ extern "C" fn handle_term_signal(_sig: i32) {
 
 fn print_usage() {
     eprintln!(
-        "ovm-tproxy 0.7.0 — Split-Brain TCP + Zero-RTT Hybrid Thread-per-Core Rust TPROXY->SOCKS5 Engine\n\
-         Usage:\n\
-           ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--client-notsent-lowat BYTES] [--client-cc ALGO] [--client-maxseg BYTES] [--no-client-quickack] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--metrics 127.0.0.1:9090]\n\
-           ovm-tproxy check -c <config.json>\n\
-           ovm-tproxy selftest -c <config.json>\n\
-           ovm-tproxy version"
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        concat!(
+            "ovm-tproxy ",
+            env!("CARGO_PKG_VERSION"),
+            " — Swiss-Watch Hardened Symbiotic Dual-Core Rust TPROXY Engine (OpenVPN DCO Burst-Paced 128KB/1MB RAM Cushion + Anti-Poison DNS + Standby Retry + OctoLink v1 + OctoSync 131K Hive-Mind DNS)"
+        ),
+        "Usage:",
+        "  ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--client-notsent-lowat BYTES] [--client-cc ALGO] [--client-maxseg BYTES] [--no-client-quickack] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--no-octolink] [--metrics 127.0.0.1:9090]",
+        "  ovm-tproxy check -c <config.json>",
+        "  ovm-tproxy selftest -c <config.json>",
+        "  ovm-tproxy version"
     );
 }
 
@@ -55,6 +63,7 @@ fn main() {
     let mut disable_pipeline = false;
     let mut disable_dns_cache = false;
     let mut disable_dns_mux = false;
+    let mut disable_octolink = false;
     let mut client_lowat_override: Option<u32> = None;
     let mut client_cc_override: Option<String> = None;
     let mut client_maxseg_override: Option<u32> = None;
@@ -104,6 +113,7 @@ fn main() {
             "--no-pipeline" => disable_pipeline = true,
             "--no-dns-cache" => disable_dns_cache = true,
             "--no-dns-mux" => disable_dns_mux = true,
+            "--no-octolink" => disable_octolink = true,
             "--no-client-quickack" => disable_client_quickack = true,
             "--client-notsent-lowat" => {
                 i += 1;
@@ -143,7 +153,13 @@ fn main() {
     }
 
     if mode == "version" {
-        println!("ovm-tproxy 0.7.0 (Split-Brain per-socket TCP tuning + adaptive L1-copy->splice(2) + 0-RTT pipelined SOCKS5 + TTL DNS cache & UDP ASSOCIATE mux)");
+        println!(
+            concat!(
+                "ovm-tproxy ",
+                env!("CARGO_PKG_VERSION"),
+                " (Swiss-Watch Hardened: OpenVPN DCO Burst-Paced 128KB/1MB RAM Cushion + Zero-Truncation EPOLLERR + Anti-Poison RFC5452 DNS + Lock-Free Cross-Worker RetryDetector + Standby Early-Data Recovery)"
+            )
+        );
         return;
     }
 
@@ -169,6 +185,9 @@ fn main() {
     }
     if disable_dns_mux {
         cfg.dns_mux = false;
+    }
+    if disable_octolink {
+        cfg.octolink_enabled = false;
     }
     if disable_client_quickack {
         cfg.client_quickack = false;
@@ -230,6 +249,9 @@ fn main() {
 
     let cfg = Arc::new(cfg);
     let metrics = Metrics::new(cfg.workers);
+    let dns_cache = dns_cache::SharedDnsCache::new();
+    let sync_state = octosync::SyncState::new();
+    let retry_det = octolink::RetryDetector::new();
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Propagate async-signal-safe GLOBAL_SHUTDOWN into Arc<AtomicBool>
@@ -250,11 +272,24 @@ fn main() {
         metrics::spawn_http_server(maddr, Arc::clone(&metrics), Arc::clone(&shutdown));
     }
 
+    if cfg.octolink_enabled {
+        if let Some(ref up) = cfg.upstream {
+            octosync::spawn_octosync_agent(
+                up.clone(),
+                Arc::clone(&dns_cache),
+                Arc::clone(&sync_state),
+                Arc::clone(&metrics),
+                Arc::clone(&shutdown),
+            );
+        }
+    }
+
     eprintln!(
-        "[ovm-tproxy] starting 0.7.0 | listen={} | workers={} | mode={:?} | client_tcp=(lowat={}B cc={} quickack={} maxseg={}) | pipeline={} | dns_mux={}(cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
+        "[ovm-tproxy] starting 0.11.0 | listen={} | workers={} | mode={:?} | octolink={} | client_tcp=(lowat={}B cc={} quickack={} maxseg={}) | pipeline={} | dns_mux={}(131K-SWR-cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
         cfg.listen_addr,
         cfg.workers,
         cfg.relay_mode,
+        cfg.octolink_enabled,
         cfg.client_notsent_lowat,
         cfg.client_cc.as_deref().unwrap_or("inherit"),
         cfg.client_quickack,
@@ -277,11 +312,14 @@ fn main() {
     for wid in 0..cfg.workers {
         let c = Arc::clone(&cfg);
         let m = Arc::clone(&metrics);
+        let dc = Arc::clone(&dns_cache);
+        let ss = Arc::clone(&sync_state);
+        let rd = Arc::clone(&retry_det);
         let s = Arc::clone(&shutdown);
         let h = std::thread::Builder::new()
             .name(format!("ovm-w{}", wid))
             .spawn(move || {
-                if let Err(e) = worker::run_worker(wid, c, m, s) {
+                if let Err(e) = worker::run_worker(wid, c, m, dc, ss, rd, s) {
                     eprintln!("[ovm-tproxy] worker {} fatal: {}", wid, e);
                     GLOBAL_SHUTDOWN.store(true, Ordering::Relaxed);
                 }

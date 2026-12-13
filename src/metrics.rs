@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,15 +62,34 @@ pub struct Metrics {
     pub pipe_pool_misses: PaddedU64,
     pub pipe_pool_discards: PaddedU64,
     pub socks_errors: PaddedU64,
+    pub target_rejects: PaddedU64,
     pub direct_conns: PaddedU64,
     pub tcp_half_closed_swept: PaddedU64,
     pub udp_dns_swept: PaddedU64,
     pub dns_cache_hits: PaddedU64,
+    pub dns_stale_hits: PaddedU64,
+    pub dns_nodata_fast: PaddedU64,
     pub dns_cache_misses: PaddedU64,
     pub dns_mux_queries: PaddedU64,
+    pub dns_sync_rx: PaddedU64,
+    pub dns_sync_tx: PaddedU64,
     pub tcp_pipelined: PaddedU64,
     pub tcp_early_bytes: PaddedU64,
     pub tcp_promoted_splice: PaddedU64,
+    pub octolink_conns: PaddedU64,
+    pub standby_hits: PaddedU64,
+    pub retry_boosts: PaddedU64,
+    pub dna_realtime: PaddedU64,
+    pub dna_interactive: PaddedU64,
+    pub prewarm_hints_tx: PaddedU64,
+    pub cushion_absorbs: PaddedU64,
+    pub cushion_bytes_absorbed: PaddedU64,
+    pub bulk_lowat_upgrades: PaddedU64,
+    pub cushion_ram_bytes: AtomicUsize,
+    pub octosync_connected: AtomicBool,
+    pub dns_entries_gauge: AtomicUsize,
+    pub worker_standby: [AtomicUsize; 32],
+    pub worker_warm_pipes: [AtomicUsize; 32],
 }
 
 impl Metrics {
@@ -91,16 +110,67 @@ impl Metrics {
             pipe_pool_misses: PaddedU64::new(),
             pipe_pool_discards: PaddedU64::new(),
             socks_errors: PaddedU64::new(),
+            target_rejects: PaddedU64::new(),
             direct_conns: PaddedU64::new(),
             tcp_half_closed_swept: PaddedU64::new(),
             udp_dns_swept: PaddedU64::new(),
             dns_cache_hits: PaddedU64::new(),
+            dns_stale_hits: PaddedU64::new(),
+            dns_nodata_fast: PaddedU64::new(),
             dns_cache_misses: PaddedU64::new(),
             dns_mux_queries: PaddedU64::new(),
+            dns_sync_rx: PaddedU64::new(),
+            dns_sync_tx: PaddedU64::new(),
             tcp_pipelined: PaddedU64::new(),
             tcp_early_bytes: PaddedU64::new(),
             tcp_promoted_splice: PaddedU64::new(),
+            octolink_conns: PaddedU64::new(),
+            standby_hits: PaddedU64::new(),
+            retry_boosts: PaddedU64::new(),
+            dna_realtime: PaddedU64::new(),
+            dna_interactive: PaddedU64::new(),
+            prewarm_hints_tx: PaddedU64::new(),
+            cushion_absorbs: PaddedU64::new(),
+            cushion_bytes_absorbed: PaddedU64::new(),
+            bulk_lowat_upgrades: PaddedU64::new(),
+            cushion_ram_bytes: AtomicUsize::new(0),
+            octosync_connected: AtomicBool::new(false),
+            dns_entries_gauge: AtomicUsize::new(0),
+            worker_standby: std::array::from_fn(|_| AtomicUsize::new(0)),
+            worker_warm_pipes: std::array::from_fn(|_| AtomicUsize::new(0)),
         })
+    }
+
+    #[inline]
+    pub fn set_worker_standby(&self, worker_id: usize, ready: usize) {
+        self.worker_standby[worker_id % 32].store(ready, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn total_standby_ready(&self) -> usize {
+        self.worker_standby.iter().map(|a| a.load(Ordering::Relaxed)).sum()
+    }
+
+    #[inline]
+    pub fn set_worker_warm_pipes(&self, worker_id: usize, cached: usize) {
+        self.worker_warm_pipes[worker_id % 32].store(cached, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn total_warm_pipes(&self) -> usize {
+        self.worker_warm_pipes.iter().map(|a| a.load(Ordering::Relaxed)).sum()
+    }
+
+    #[inline]
+    pub fn add_cushion_bytes(&self, n: usize) {
+        self.cushion_ram_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn sub_cushion_bytes(&self, n: usize) {
+        let _ = self.cushion_ram_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(n))
+        });
     }
 
     pub fn render_metrics_json(&self) -> String {
@@ -114,21 +184,26 @@ impl Metrics {
             100.0
         };
         let dhits = self.dns_cache_hits.load();
+        let dstale = self.dns_stale_hits.load();
         let dmisses = self.dns_cache_misses.load();
-        let dns_hit_pct = if dhits + dmisses > 0 {
-            (dhits as f64) * 100.0 / ((dhits + dmisses) as f64)
+        let dns_hit_pct = if dhits + dstale + dmisses > 0 {
+            ((dhits + dstale) as f64) * 100.0 / ((dhits + dstale + dmisses) as f64)
         } else {
             0.0
         };
         format!(
             concat!(
-                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"0.7.0\",",
+                "{{\"engine\":\"ovm-tproxy-rs\",\"version\":\"",
+                env!("CARGO_PKG_VERSION"),
+                "\",",
                 "\"workers\":{},\"uptime_sec\":{},",
                 "\"tcp_active\":{},\"tcp_total\":{},\"tcp_half_closed_swept\":{},",
                 "\"tcp_pipelined\":{},\"tcp_early_bytes\":{},\"tcp_promoted_splice\":{},",
+                "\"octosync_connected\":{},\"octolink_conns\":{},\"standby_hits\":{},\"standby_ready\":{},\"retry_boosts\":{},\"dna_realtime\":{},\"dna_interactive\":{},\"prewarm_hints_tx\":{},",
+                "\"cushion_ram_kb\":{},\"cushion_absorbs\":{},\"cushion_bytes_absorbed\":{},\"bulk_lowat_upgrades\":{},\"warm_pipes\":{},",
                 "\"udp_active\":{},\"udp_total\":{},\"udp_dns_swept\":{},\"quic_dropped\":{},",
-                "\"dns_cache_hits\":{},\"dns_cache_misses\":{},\"dns_cache_hit_pct\":{:.2},\"dns_mux_queries\":{},",
-                "\"direct_conns\":{},\"socks_errors\":{},",
+                "\"dns_cache_hits\":{},\"dns_stale_hits\":{},\"dns_nodata_fast\":{},\"dns_cache_misses\":{},\"dns_cache_hit_pct\":{:.2},\"dns_entries\":{},\"dns_mux_queries\":{},\"dns_sync_rx\":{},\"dns_sync_tx\":{},",
+                "\"direct_conns\":{},\"socks_errors\":{},\"target_rejects\":{},",
                 "\"bytes_c2u\":{},\"bytes_u2c\":{},",
                 "\"spliced_bytes\":{},\"copied_bytes\":{},\"zero_copy_pct\":{:.2},",
                 "\"pipe_pool_hits\":{},\"pipe_pool_misses\":{},\"pipe_pool_discards\":{},",
@@ -142,16 +217,35 @@ impl Metrics {
             self.tcp_pipelined.load(),
             self.tcp_early_bytes.load(),
             self.tcp_promoted_splice.load(),
+            self.octosync_connected.load(Ordering::Relaxed),
+            self.octolink_conns.load(),
+            self.standby_hits.load(),
+            self.total_standby_ready(),
+            self.retry_boosts.load(),
+            self.dna_realtime.load(),
+            self.dna_interactive.load(),
+            self.prewarm_hints_tx.load(),
+            self.cushion_ram_bytes.load(Ordering::Relaxed) / 1024,
+            self.cushion_absorbs.load(),
+            self.cushion_bytes_absorbed.load(),
+            self.bulk_lowat_upgrades.load(),
+            self.total_warm_pipes(),
             self.udp_active.load().max(0),
             self.udp_total.load(),
             self.udp_dns_swept.load(),
             self.quic_dropped.load(),
             dhits,
+            dstale,
+            self.dns_nodata_fast.load(),
             dmisses,
             dns_hit_pct,
+            self.dns_entries_gauge.load(Ordering::Relaxed),
             self.dns_mux_queries.load(),
+            self.dns_sync_rx.load(),
+            self.dns_sync_tx.load(),
             self.direct_conns.load(),
             self.socks_errors.load(),
+            self.target_rejects.load(),
             self.bytes_c2u.load(),
             self.bytes_u2c.load(),
             spliced,
