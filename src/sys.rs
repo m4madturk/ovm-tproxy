@@ -30,7 +30,13 @@ pub const SO_ERROR: i32 = 4;
 pub const SO_SNDBUF: i32 = 7;
 pub const SO_RCVBUF: i32 = 8;
 pub const SO_KEEPALIVE: i32 = 9;
+pub const SO_PRIORITY: i32 = 12;
 pub const SO_REUSEPORT: i32 = 15;
+
+// Linux <linux/pkt_sched.h> skb->priority bands (mapped natively by sch_fq priomap!)
+pub const TC_PRIO_BESTEFFORT: i32 = 0; // fq band 1 (normal 3x weight)
+pub const TC_PRIO_BULK: i32 = 2;       // fq band 2 (bulk 1x weight)
+pub const TC_PRIO_INTERACTIVE: i32 = 6; // fq band 0 (express 9x weight!)
 
 pub const IP_TRANSPARENT: i32 = 19;
 pub const IP_RECVORIGDSTADDR: i32 = 20;
@@ -298,6 +304,11 @@ pub fn set_tcp_notsent_lowat(fd: i32, bytes: i32) {
     let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, bytes);
 }
 
+#[inline]
+pub fn set_socket_priority(fd: i32, prio: i32) {
+    let _ = setsockopt_i32(fd, SOL_SOCKET, SO_PRIORITY, prio);
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientTcpTuning {
     pub notsent_lowat: u32,
@@ -331,6 +342,9 @@ impl ClientTcpTuning {
         if self.notsent_lowat > 0 {
             let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, self.notsent_lowat as i32);
         }
+        // Start every fresh connection in Express Band 0 (TLS handshake / HTTP request / chat)
+        // until VipValve classifies it at >= 32 KB!
+        set_socket_priority(fd, TC_PRIO_INTERACTIVE);
         if self.quickack {
             set_tcp_quickack(fd);
         }
@@ -338,19 +352,24 @@ impl ClientTcpTuning {
 }
 
 #[inline]
-pub fn get_so_error(fd: i32) -> i32 {
-    let mut err: i32 = 0;
+pub fn getsockopt_i32(fd: i32, level: i32, opt: i32) -> Result<i32, i32> {
+    let mut val: i32 = 0;
     let mut len: u32 = size_of::<i32>() as u32;
     let rc = unsafe {
         getsockopt(
             fd,
-            SOL_SOCKET,
-            SO_ERROR,
-            (&mut err as *mut i32).cast::<c_void>(),
+            level,
+            opt,
+            (&mut val as *mut i32).cast::<c_void>(),
             &mut len,
         )
     };
-    if rc == 0 { err } else { errno() }
+    if rc == 0 { Ok(val) } else { Err(errno()) }
+}
+
+#[inline]
+pub fn get_so_error(fd: i32) -> i32 {
+    getsockopt_i32(fd, SOL_SOCKET, SO_ERROR).unwrap_or_else(|e| e)
 }
 
 #[inline]

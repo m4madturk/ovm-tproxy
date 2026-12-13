@@ -17,6 +17,7 @@ mod socks5;
 mod sys;
 mod tcp_conn;
 mod udp_relay;
+mod vip_valve;
 mod worker;
 
 use std::env;
@@ -252,6 +253,7 @@ fn main() {
     let dns_cache = dns_cache::SharedDnsCache::new();
     let sync_state = octosync::SyncState::new();
     let retry_det = octolink::RetryDetector::new();
+    let vip_valve = vip_valve::VipValve::new();
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Propagate async-signal-safe GLOBAL_SHUTDOWN into Arc<AtomicBool>
@@ -285,7 +287,11 @@ fn main() {
     }
 
     eprintln!(
-        "[ovm-tproxy] starting 0.11.0 | listen={} | workers={} | mode={:?} | octolink={} | client_tcp=(lowat={}B cc={} quickack={} maxseg={}) | pipeline={} | dns_mux={}(131K-SWR-cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB",
+        concat!(
+            "[ovm-tproxy] starting ",
+            env!("CARGO_PKG_VERSION"),
+            " | listen={} | workers={} | mode={:?} | octolink={} | vip_valve=128KB-adaptive | client_tcp=(lowat={}B cc={} quickack={} maxseg={}) | pipeline={} | dns_mux={}(131K-SWR-cache={}) | upstream={} | quic_reject={} | udp_timeout={}s(dns={}s) | tcp_hc={}s | pipe={}KB"
+        ),
         cfg.listen_addr,
         cfg.workers,
         cfg.relay_mode,
@@ -315,11 +321,12 @@ fn main() {
         let dc = Arc::clone(&dns_cache);
         let ss = Arc::clone(&sync_state);
         let rd = Arc::clone(&retry_det);
+        let vv = Arc::clone(&vip_valve);
         let s = Arc::clone(&shutdown);
         let h = std::thread::Builder::new()
             .name(format!("ovm-w{}", wid))
             .spawn(move || {
-                if let Err(e) = worker::run_worker(wid, c, m, dc, ss, rd, s) {
+                if let Err(e) = worker::run_worker(wid, c, m, dc, ss, rd, vv, s) {
                     eprintln!("[ovm-tproxy] worker {} fatal: {}", wid, e);
                     GLOBAL_SHUTDOWN.store(true, Ordering::Relaxed);
                 }

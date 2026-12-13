@@ -15,6 +15,7 @@ use crate::pipe_pool::PipePool;
 use crate::sys::{self, EpollEvent, EPOLLET, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 use crate::tcp_conn::{Step, TcpConn, TcpState};
 use crate::udp_relay::{UdpReplyCache, UdpSession};
+use crate::vip_valve::VipValve;
 
 const KIND_TCP_LISTEN: u8 = 0;
 const KIND_UDP_LISTEN: u8 = 1;
@@ -116,6 +117,7 @@ pub fn run_worker(
     dns_cache: Arc<SharedDnsCache>,
     sync_state: Arc<SyncState>,
     retry_det: Arc<RetryDetector>,
+    vip_valve: Arc<VipValve>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // Pin each worker 1:1 to its CPU core for L1/L2 locality and minimal p99 tail jitter.
@@ -188,6 +190,7 @@ pub fn run_worker(
                     cfg.relay_mode,
                     cfg.client_quickack,
                     &mut pipe_pool,
+                    &vip_valve,
                     &mut scratch,
                     &metrics,
                     now_sec,
@@ -210,7 +213,7 @@ pub fn run_worker(
                         if conn.was_short_failed(now_sec) {
                             retry_det.record_short_fail(conn.client_ip, conn.orig_dst, now_sec);
                         }
-                        conn.close(&mut pipe_pool, &metrics);
+                        conn.close(&mut pipe_pool, &vip_valve, &metrics);
                         metrics.tcp_active.add(-1);
                     }
                 }
@@ -239,6 +242,7 @@ pub fn run_worker(
                                     &sync_state,
                                     &mut standby_pool,
                                     &retry_det,
+                                    &vip_valve,
                                     &mut tcp_slab,
                                     &mut resched_q,
                                     &mut pipe_pool,
@@ -256,31 +260,31 @@ pub fn run_worker(
                     for _ in 0..UDP_BURST {
                         match sys::recvmsg_orig_dst(udp_listen_fd, &mut scratch) {
                             Ok(Some((len, client_addr, orig_dst))) => {
+                                if cfg.upstream.is_some() && config::is_private_ip(orig_dst.ip()) {
+                                    metrics.private_blocked.inc(1);
+                                    continue;
+                                }
                                 if (cfg.reject_udp_443 || sync_state.block_quic()) && orig_dst.port() == 443 {
                                     metrics.quic_dropped.inc(1);
                                     continue;
                                 }
                                 // Fast-path public DNS (UDP:53) through worker TTL cache + persistent UDP ASSOCIATE mux!
                                 if cfg.dns_mux && orig_dst.port() == 53 {
-                                    let is_direct = cfg.upstream.is_none()
-                                        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
-                                    if !is_direct {
-                                        if let Some(up) = cfg.upstream.as_ref() {
-                                            if dns_mux.handle_query(
-                                                epfd,
-                                                client_addr,
-                                                orig_dst,
-                                                &scratch[..len],
-                                                up,
-                                                cfg.dns_cache,
-                                                cfg.reject_udp_443,
-                                                &mut udp_reply_cache,
-                                                &mut udp_pkt_buf,
-                                                &metrics,
-                                                now_sec,
-                                            ) {
-                                                continue;
-                                            }
+                                    if let Some(up) = cfg.upstream.as_ref() {
+                                        if dns_mux.handle_query(
+                                            epfd,
+                                            client_addr,
+                                            orig_dst,
+                                            &scratch[..len],
+                                            up,
+                                            cfg.dns_cache,
+                                            cfg.reject_udp_443,
+                                            &mut udp_reply_cache,
+                                            &mut udp_pkt_buf,
+                                            &metrics,
+                                            now_sec,
+                                        ) {
+                                            continue;
                                         }
                                     }
                                 }
@@ -314,6 +318,7 @@ pub fn run_worker(
                             cfg.socks5_pipeline,
                             cfg.client_quickack,
                             &mut pipe_pool,
+                            &vip_valve,
                             &mut scratch,
                             &metrics,
                             now_sec,
@@ -331,6 +336,7 @@ pub fn run_worker(
                                 &cfg,
                                 &sync_state,
                                 &mut pipe_pool,
+                                &vip_valve,
                                 &mut scratch,
                                 &metrics,
                             );
@@ -353,7 +359,7 @@ pub fn run_worker(
                                 if conn.was_short_failed(now_sec) {
                                     retry_det.record_short_fail(conn.client_ip, conn.orig_dst, now_sec);
                                 }
-                                conn.close(&mut pipe_pool, &metrics);
+                                conn.close(&mut pipe_pool, &vip_valve, &metrics);
                                 metrics.tcp_active.add(-1);
                             }
                         }
@@ -428,6 +434,7 @@ pub fn run_worker(
                 &mut udp_slab,
                 &mut udp_by_client,
                 &mut pipe_pool,
+                &vip_valve,
                 &metrics,
             );
             dns_mux.sweep(now_sec);
@@ -440,7 +447,7 @@ pub fn run_worker(
     for idx in 0..tcp_slab.entries.len() as u32 {
         let epoch = tcp_slab.entries[idx as usize].generation;
         if let Some(conn) = tcp_slab.remove(idx, epoch) {
-            conn.close(&mut pipe_pool, &metrics);
+            conn.close(&mut pipe_pool, &vip_valve, &metrics);
             metrics.tcp_active.add(-1);
         }
     }
@@ -462,6 +469,7 @@ fn retry_standby(
     cfg: &EngineConfig,
     sync_state: &SyncState,
     pipe_pool: &mut PipePool,
+    vip_valve: &VipValve,
     scratch: &mut [u8],
     metrics: &Metrics,
 ) -> Step {
@@ -485,6 +493,7 @@ fn retry_standby(
                 cfg.socks5_pipeline,
                 cfg.client_quickack,
                 pipe_pool,
+                vip_valve,
                 scratch,
                 metrics,
             )
@@ -511,6 +520,7 @@ fn handle_new_tcp(
     sync_state: &SyncState,
     standby_pool: &mut StandbyPool,
     retry_det: &RetryDetector,
+    vip_valve: &VipValve,
     tcp_slab: &mut GenSlab<TcpConn>,
     resched_q: &mut VecDeque<(u32, u32)>,
     pipe_pool: &mut PipePool,
@@ -518,8 +528,14 @@ fn handle_new_tcp(
     metrics: &Metrics,
     now_sec: u64,
 ) {
-    let direct = cfg.upstream.is_none()
-        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
+    // STRICT OPSEC INVARIANT (`v0.12.0`): when tunneling (`upstream.is_some()`), NEVER allow ANY
+    // user connection to exit directly from the Iran Edge or touch internal RFC1918/loopback LAN!
+    if cfg.upstream.is_some() && config::is_private_ip(orig_dst.ip()) {
+        metrics.private_blocked.inc(1);
+        sys::close_fd(client_fd);
+        return;
+    }
+    let direct = cfg.upstream.is_none();
 
     if !direct && orig_dst.port() == 443 {
         if let IpAddr::V4(v4) = orig_dst.ip() {
@@ -618,6 +634,7 @@ fn handle_new_tcp(
         req_flags,
         connected_now,
         cfg.relay_mode,
+        cfg.client_notsent_lowat,
         now_sec,
     );
 
@@ -633,6 +650,7 @@ fn handle_new_tcp(
         cfg.socks5_pipeline,
         cfg.client_quickack,
         pipe_pool,
+        vip_valve,
         scratch,
         metrics,
     ) {
@@ -643,6 +661,7 @@ fn handle_new_tcp(
             cfg,
             sync_state,
             pipe_pool,
+            vip_valve,
             scratch,
             metrics,
         ),
@@ -657,7 +676,7 @@ fn handle_new_tcp(
             resched_q.push_back((slot, epoch));
         }
         Step::Close | Step::StandbyRetry => {
-            conn.close(pipe_pool, metrics);
+            conn.close(pipe_pool, vip_valve, metrics);
             tcp_slab.free.push(slot);
             metrics.tcp_active.add(-1);
         }
@@ -678,8 +697,11 @@ fn handle_udp_packet(
     metrics: &Metrics,
     now_sec: u64,
 ) {
-    let direct = cfg.upstream.is_none()
-        || (cfg.bypass_private_ip && config::is_private_ip(orig_dst.ip()));
+    if cfg.upstream.is_some() && config::is_private_ip(orig_dst.ip()) {
+        metrics.private_blocked.inc(1);
+        return;
+    }
+    let direct = cfg.upstream.is_none();
     let direct_is_v6 = direct && orig_dst.is_ipv6();
     let sess_key = (client_addr, direct, direct_is_v6);
 
@@ -769,6 +791,7 @@ fn sweep_idle(
     udp_slab: &mut GenSlab<UdpSession>,
     udp_by_client: &mut HashMap<(SocketAddr, bool, bool), (u32, u32)>,
     pipe_pool: &mut PipePool,
+    vip_valve: &VipValve,
     metrics: &Metrics,
 ) {
     let mut expired_udp = Vec::new();
@@ -808,7 +831,7 @@ fn sweep_idle(
     }
     for (slot, epoch, is_hc) in expired_tcp {
         if let Some(conn) = tcp_slab.remove(slot, epoch) {
-            conn.close(pipe_pool, metrics);
+            conn.close(pipe_pool, vip_valve, metrics);
             metrics.tcp_active.add(-1);
             if is_hc {
                 metrics.tcp_half_closed_swept.inc(1);

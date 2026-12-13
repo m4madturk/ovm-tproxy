@@ -22,6 +22,10 @@ use crate::socks5;
 use crate::sys::{
     self, EAGAIN, EINTR, EINVAL, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP,
 };
+use crate::vip_valve::{
+    VipValve, LOWAT_HYSTERESIS_BYTES, STAGE1_ACTIVE_BYTES, STAGE2_BULK_BYTES,
+    VALVE_RECHECK_STEP_BYTES,
+};
 
 const FAIRNESS_BUDGET: usize = 512 * 1024;
 const SPLICE_CHUNK: usize = 256 * 1024;
@@ -35,8 +39,6 @@ const CUSHION_MAX_PER_FLOW: usize = 1024 * 1024; // 1 MB max per stalled bulk fl
 const CUSHION_CHUNK_CAP: usize = 64 * 1024; // 64 KB coalesced chunks -> 45x fewer allocs & send() syscalls
 const CUSHION_DRAIN_BURST: usize = 128 * 1024; // Smooth 128 KB/tick wakeup pacing -> protects ovpn DCO 1-SKB TCP slot!
 const CUSHION_GLOBAL_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MB hard global RAM cap across all workers
-const BULK_LOWAT_PROMOTE_BYTES: u64 = 512 * 1024; // Promote client TCP_NOTSENT_LOWAT 64KB -> 128KB for bulk flows
-const BULK_LOWAT_BYTES: i32 = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -149,6 +151,9 @@ pub struct TcpConn {
     pub u_read: bool,
     pub u_write: bool,
     pub in_resched: bool,
+    pub vip_stage: u8,
+    pub applied_lowat: i32,
+    pub next_valve_check_bytes: u64,
     pub c2u: HalfDir,
     pub u2c: HalfDir,
     pub created_sec: u64,
@@ -174,6 +179,7 @@ impl TcpConn {
         req_flags: u8,
         connected_immediately: bool,
         relay_mode: RelayMode,
+        initial_lowat: u32,
         now_sec: u64,
     ) -> Self {
         let start_splice = relay_mode == RelayMode::Splice;
@@ -201,6 +207,9 @@ impl TcpConn {
             u_read: connected_immediately,
             u_write: connected_immediately,
             in_resched: false,
+            vip_stage: 0,
+            applied_lowat: initial_lowat as i32,
+            next_valve_check_bytes: STAGE1_ACTIVE_BYTES,
             c2u: HalfDir::new(start_splice),
             u2c: HalfDir::new(start_splice),
             created_sec: now_sec,
@@ -223,6 +232,20 @@ impl TcpConn {
                 || self.state != TcpState::Relaying)
     }
 
+    #[inline]
+    fn sync_vip_lowat(&mut self, active_dl: u16, metrics: &Metrics) {
+        let target = VipValve::recommended_lowat(active_dl, self.vip_stage);
+        if (target - self.applied_lowat).abs() >= LOWAT_HYSTERESIS_BYTES {
+            let prev = self.applied_lowat;
+            self.applied_lowat = target;
+            sys::set_tcp_notsent_lowat(self.client_fd, target);
+            metrics.vip_valve_adjusts.inc(1);
+            if active_dl >= 2 && target < prev {
+                metrics.vip_multi_throttles.inc(1);
+            }
+        }
+    }
+
     /// Kickstart SOCKS5 / OctoLink handshake immediately if `connect()` completed synchronously.
     #[allow(clippy::too_many_arguments)]
     pub fn kickstart(
@@ -232,6 +255,7 @@ impl TcpConn {
         pipeline: bool,
         client_quickack: bool,
         pool: &mut PipePool,
+        vip_valve: &VipValve,
         scratch: &mut [u8],
         metrics: &Metrics,
     ) -> Step {
@@ -243,7 +267,7 @@ impl TcpConn {
             }
         }
         if self.state == TcpState::Relaying {
-            return self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics);
+            return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics);
         }
         Step::Keep
     }
@@ -259,6 +283,7 @@ impl TcpConn {
         pipeline: bool,
         client_quickack: bool,
         pool: &mut PipePool,
+        vip_valve: &VipValve,
         scratch: &mut [u8],
         metrics: &Metrics,
         now_sec: u64,
@@ -286,7 +311,7 @@ impl TcpConn {
                 self.c2u.cleanup(pool, metrics);
                 self.c2u.copy_buf.clear();
                 self.c2u.copy_pos = 0;
-                return self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics);
+                return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics);
             }
             return Step::Close;
         }
@@ -331,7 +356,7 @@ impl TcpConn {
             self.u_write = true;
         }
 
-        self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics)
     }
 
     /// Resume a connection that hit `FAIRNESS_BUDGET` on the previous tick.
@@ -341,6 +366,7 @@ impl TcpConn {
         relay_mode: RelayMode,
         client_quickack: bool,
         pool: &mut PipePool,
+        vip_valve: &VipValve,
         scratch: &mut [u8],
         metrics: &Metrics,
         now_sec: u64,
@@ -349,7 +375,7 @@ impl TcpConn {
         if self.state != TcpState::Relaying {
             return Step::Keep;
         }
-        self.drive_relay(relay_mode, client_quickack, pool, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics)
     }
 
     fn drive_relay(
@@ -357,6 +383,7 @@ impl TcpConn {
         relay_mode: RelayMode,
         client_quickack: bool,
         pool: &mut PipePool,
+        vip_valve: &VipValve,
         scratch: &mut [u8],
         metrics: &Metrics,
     ) -> Step {
@@ -388,6 +415,7 @@ impl TcpConn {
                     &mut self.c_read,
                     &mut self.u_write,
                     true,
+                    CUSHION_DRAIN_BURST,
                     pool,
                     scratch,
                     metrics,
@@ -440,6 +468,12 @@ impl TcpConn {
                 RelayMode::Copy => false,
                 RelayMode::Auto => self.u2c.use_splice,
             };
+            let drain_burst = if self.vip_stage > 0 {
+                let (a, _) = vip_valve.snapshot(self.client_ip);
+                VipValve::recommended_drain_burst(a)
+            } else {
+                CUSHION_DRAIN_BURST
+            };
             let res = if use_splice || self.u2c.cushion_bytes > 0 {
                 pump_direction(
                     self.upstream_fd,
@@ -448,6 +482,7 @@ impl TcpConn {
                     &mut self.u_read,
                     &mut self.c_write,
                     false,
+                    drain_burst,
                     pool,
                     scratch,
                     metrics,
@@ -489,16 +524,37 @@ impl TcpConn {
             }
         }
 
-        // Dynamic Bulk Lowat Scaling: once a download proves >= 512 KB, lift ONLY its client_fd
-        // TCP_NOTSENT_LOWAT from 64 KB -> 256 KB so high-BDP mobile OpenVPN BBR streams never starve!
-        if !self.u2c.bulk_lowat_applied && self.u2c.total_bytes >= BULK_LOWAT_PROMOTE_BYTES {
+        // Per-VIP Adaptive Tunnel Valve (`v0.12.0`):
+        //   - Stage 0 (< 32 KB): Express Band 0 (`TC_PRIO_INTERACTIVE = 6`) for instant TLS/chat/web handshakes.
+        //   - Stage 1 (>= 32 KB): Registers active download on VIP, moves to Normal Band 1 (`TC_PRIO_BESTEFFORT`),
+        //     and dynamically divides the VIP's 128 KB tunnel budget across concurrent active streams (`128KB / N`).
+        //   - Stage 2 (>= 256 KB): Registers heavy bulk stream on VIP, moves to Bulk Band 2 (`TC_PRIO_BULK = 2`),
+        //     grants solo stream full 128 KB lowat or throttles parallel streams down to `16..64 KB` each!
+        //   - Re-evaluates every 128 KB so streams tighten when sibling downloads join and widen when they close.
+        let u2c_bytes = self.u2c.total_bytes;
+        if self.vip_stage == 0 && u2c_bytes >= STAGE1_ACTIVE_BYTES {
+            let (a, _) = vip_valve.enter_stage1(self.client_ip, metrics);
+            self.vip_stage = 1;
+            sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BESTEFFORT);
+            self.sync_vip_lowat(a, metrics);
+            self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
+        }
+        if self.vip_stage == 1 && u2c_bytes >= STAGE2_BULK_BYTES {
+            let (a, _) = vip_valve.enter_stage2(self.client_ip, metrics);
+            self.vip_stage = 2;
             self.u2c.bulk_lowat_applied = true;
-            sys::set_tcp_notsent_lowat(self.client_fd, BULK_LOWAT_BYTES);
+            sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BULK);
             metrics.bulk_lowat_upgrades.inc(1);
+            self.sync_vip_lowat(a, metrics);
+            self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
+        } else if self.vip_stage > 0 && u2c_bytes >= self.next_valve_check_bytes {
+            let (a, _) = vip_valve.snapshot(self.client_ip);
+            self.sync_vip_lowat(a, metrics);
+            self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
         }
 
         // Phase 3 RAM Split-TCP Absorption Cushion: when mobile client_fd stalls (`!self.c_write`),
-        // absorb upstream bursts on proven bulk streams (>= 256 KB) into 512KB pipe + up to 2MB RAM
+        // absorb upstream bursts on proven bulk streams (>= 256 KB) into 512KB pipe + adaptive RAM cap
         // so Germany CDN/Bridge TCP congestion windows NEVER collapse during Iran 4G radio fades!
         if !self.c_write
             && self.u_read
@@ -507,10 +563,17 @@ impl TcpConn {
             && self.u2c.copy_pos >= self.u2c.copy_buf.len()
             && self.u2c.total_bytes >= CUSHION_ACTIVATE_BYTES
         {
+            let flow_cap = if self.vip_stage >= 2 {
+                let (_, b) = vip_valve.snapshot(self.client_ip);
+                VipValve::recommended_cushion_cap(b)
+            } else {
+                CUSHION_MAX_PER_FLOW
+            };
             match absorb_u2c_into_cushion(
                 self.upstream_fd,
                 &mut self.u2c,
                 &mut self.u_read,
+                flow_cap,
                 pool,
                 scratch,
                 metrics,
@@ -1118,7 +1181,11 @@ impl TcpConn {
         self.c2u.eof_in || self.u2c.eof_in
     }
 
-    pub fn close(mut self, pool: &mut PipePool, metrics: &Metrics) {
+    pub fn close(mut self, pool: &mut PipePool, vip_valve: &VipValve, metrics: &Metrics) {
+        if self.vip_stage > 0 {
+            vip_valve.release(self.client_ip, self.vip_stage, metrics);
+            self.vip_stage = 0;
+        }
         self.c2u.cleanup(pool, metrics);
         self.u2c.cleanup(pool, metrics);
         // Closing un-duplicated sockets automatically removes them from epoll on Linux (0 extra syscalls)
@@ -1283,6 +1350,7 @@ fn absorb_u2c_into_cushion(
     in_fd: i32,
     dir: &mut HalfDir,
     in_readable: &mut bool,
+    flow_cushion_cap: usize,
     pool: &mut PipePool,
     scratch: &mut [u8],
     metrics: &Metrics,
@@ -1350,7 +1418,7 @@ fn absorb_u2c_into_cushion(
         let was_empty = dir.cushion_bytes == 0;
         let mut absorbed_now = 0usize;
         while budget > 0 && !dir.eof_in && *in_readable {
-            let flow_room = CUSHION_MAX_PER_FLOW.saturating_sub(dir.cushion_bytes);
+            let flow_room = flow_cushion_cap.saturating_sub(dir.cushion_bytes);
             if flow_room == 0 {
                 break; // Keep *in_readable = true so we resume as soon as client drains!
             }
@@ -1414,7 +1482,7 @@ fn absorb_u2c_into_cushion(
     if budget == 0
         && !dir.eof_in
         && *in_readable
-        && dir.cushion_bytes < CUSHION_MAX_PER_FLOW
+        && dir.cushion_bytes < flow_cushion_cap
         && metrics.cushion_ram_bytes.load(Ordering::Relaxed) + 4096 <= CUSHION_GLOBAL_MAX_BYTES
     {
         PumpResult::BudgetHit
@@ -1431,6 +1499,7 @@ fn pump_direction(
     in_readable: &mut bool,
     out_writable: &mut bool,
     is_c2u: bool,
+    cushion_drain_burst: usize,
     pool: &mut PipePool,
     scratch: &mut [u8],
     metrics: &Metrics,
@@ -1495,7 +1564,7 @@ fn pump_direction(
     // Pace wakeup drain at <= 128 KB/tick so waking bulk downloads never microburst ovpn DCO's 1-SKB slot!
     let mut budget = FAIRNESS_BUDGET;
     if dir.cushion_bytes > 0 {
-        let mut c_budget = budget.min(CUSHION_DRAIN_BURST);
+        let mut c_budget = budget.min(cushion_drain_burst);
         let c_start = c_budget;
         match drain_cushion(out_fd, dir, out_writable, metrics, &mut c_budget) {
             PumpResult::Ok => {
@@ -1842,7 +1911,15 @@ mod tests {
                 break;
             }
             u_read = true;
-            let _ = absorb_u2c_into_cushion(up_fd, &mut dir, &mut u_read, &mut pool, &mut scratch, &metrics);
+            let _ = absorb_u2c_into_cushion(
+                up_fd,
+                &mut dir,
+                &mut u_read,
+                CUSHION_MAX_PER_FLOW,
+                &mut pool,
+                &mut scratch,
+                &metrics,
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(dir.buffered > 0, "expected kernel pipe packed first");
@@ -1863,7 +1940,18 @@ mod tests {
             }
             c_write = true;
             u_read = !dir.eof_in;
-            match pump_direction(up_fd, cl_fd, &mut dir, &mut u_read, &mut c_write, false, &mut pool, &mut scratch, &metrics) {
+            match pump_direction(
+                up_fd,
+                cl_fd,
+                &mut dir,
+                &mut u_read,
+                &mut c_write,
+                false,
+                CUSHION_DRAIN_BURST,
+                &mut pool,
+                &mut scratch,
+                &metrics,
+            ) {
                 PumpResult::SrcError | PumpResult::DstError => panic!("unexpected pump error"),
                 _ => {}
             }
@@ -1939,7 +2027,15 @@ mod tests {
                 }
             }
             if u_read && !dir.eof_in {
-                let _ = absorb_u2c_into_cushion(up_fd, &mut dir, &mut u_read, &mut pool, &mut scratch, &metrics);
+                let _ = absorb_u2c_into_cushion(
+                    up_fd,
+                    &mut dir,
+                    &mut u_read,
+                    CUSHION_MAX_PER_FLOW,
+                    &mut pool,
+                    &mut scratch,
+                    &metrics,
+                );
             }
         }
         assert!(dir.buffered > 0 && dir.buffered < 256 * 1024, "pipe should be full below 256KB (got {})", dir.buffered);
@@ -1969,12 +2065,31 @@ mod tests {
                 }
             }
             if c_write && (dir.has_pending() || (u_read && !dir.eof_in)) {
-                match pump_direction(up_fd, cl_fd, &mut dir, &mut u_read, &mut c_write, false, &mut pool, &mut scratch, &metrics) {
+                match pump_direction(
+                    up_fd,
+                    cl_fd,
+                    &mut dir,
+                    &mut u_read,
+                    &mut c_write,
+                    false,
+                    CUSHION_DRAIN_BURST,
+                    &mut pool,
+                    &mut scratch,
+                    &metrics,
+                ) {
                     PumpResult::SrcError | PumpResult::DstError => panic!("unexpected pump error"),
                     _ => {}
                 }
             } else if !c_write && u_read && !dir.eof_in {
-                let _ = absorb_u2c_into_cushion(up_fd, &mut dir, &mut u_read, &mut pool, &mut scratch, &metrics);
+                let _ = absorb_u2c_into_cushion(
+                    up_fd,
+                    &mut dir,
+                    &mut u_read,
+                    CUSHION_MAX_PER_FLOW,
+                    &mut pool,
+                    &mut scratch,
+                    &metrics,
+                );
             }
             if dir.eof_in && !dir.has_pending() && !dir.shut_out {
                 sys::shutdown_wr(cl_fd);
@@ -2021,6 +2136,7 @@ mod tests {
         });
 
         let metrics = Metrics::new(1);
+        let vip_valve = VipValve::new();
         let mut pool = PipePool::new(16, 4, 64 * 1024);
         let mut scratch = vec![0u8; 65536];
         let mut conn = TcpConn::new(
@@ -2035,6 +2151,7 @@ mod tests {
             0,
             true,
             RelayMode::Splice,
+            65536,
             10,
         );
         conn.u2c.total_bytes = CUSHION_ACTIVATE_BYTES;
@@ -2046,7 +2163,15 @@ mod tests {
                 break;
             }
             conn.u_read = true;
-            let _ = absorb_u2c_into_cushion(conn.upstream_fd, &mut conn.u2c, &mut conn.u_read, &mut pool, &mut scratch, &metrics);
+            let _ = absorb_u2c_into_cushion(
+                conn.upstream_fd,
+                &mut conn.u2c,
+                &mut conn.u_read,
+                CUSHION_MAX_PER_FLOW,
+                &mut pool,
+                &mut scratch,
+                &metrics,
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(conn.u2c.has_pending());
@@ -2060,6 +2185,7 @@ mod tests {
             true,
             false,
             &mut pool,
+            &vip_valve,
             &mut scratch,
             &metrics,
             11,
@@ -2082,6 +2208,7 @@ mod tests {
                 true,
                 false,
                 &mut pool,
+                &vip_valve,
                 &mut scratch,
                 &metrics,
                 12,
@@ -2094,9 +2221,181 @@ mod tests {
 
         sender.join().unwrap();
         let got = recv_thread.join().unwrap();
-        conn.close(&mut pool, &metrics);
+        conn.close(&mut pool, &vip_valve, &metrics);
         assert_eq!(got.len(), payload.len());
         assert_eq!(got, payload);
         assert_eq!(metrics.cushion_ram_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn per_vip_adaptive_valve_throttles_parallel_kernel_sockets_and_recovers_solo() {
+        let metrics = Metrics::new(1);
+        let vip_valve = VipValve::new();
+        let mut pool = PipePool::new(32, 8, 256 * 1024);
+        let mut scratch = vec![0u8; 65536];
+        let vip: IpAddr = "10.8.55.10".parse().unwrap();
+
+        let make_flow = || {
+            let l_up = TcpListener::bind("127.0.0.1:0").unwrap();
+            let l_cl = TcpListener::bind("127.0.0.1:0").unwrap();
+            let up_addr = l_up.local_addr().unwrap();
+            let cl_addr = l_cl.local_addr().unwrap();
+            let up_writer = TcpStream::connect(up_addr).unwrap();
+            let (up_rx, _) = l_up.accept().unwrap();
+            let cl_reader = TcpStream::connect(cl_addr).unwrap();
+            let (cl_tx, _) = l_cl.accept().unwrap();
+            up_rx.set_nonblocking(true).unwrap();
+            cl_tx.set_nonblocking(true).unwrap();
+            cl_reader.set_nonblocking(true).unwrap();
+            let up_fd = up_rx.into_raw_fd();
+            let cl_fd = cl_tx.into_raw_fd();
+            sys::set_tcp_notsent_lowat(cl_fd, 65536);
+            sys::set_socket_priority(cl_fd, sys::TC_PRIO_INTERACTIVE);
+            let conn = TcpConn::new(
+                cl_fd,
+                up_fd,
+                vip,
+                up_addr,
+                true,
+                false,
+                false,
+                TrafficDna::Auto,
+                0,
+                true,
+                RelayMode::Splice,
+                65536,
+                1,
+            );
+            (conn, up_writer, cl_reader)
+        };
+
+        let mut flows = Vec::new();
+        for _ in 0..4 {
+            flows.push(make_flow());
+        }
+
+        // Initial Stage 0 check: Express Band 0 (SO_PRIORITY == 6) and 64KB lowat
+        assert_eq!(
+            sys::getsockopt_i32(flows[0].0.client_fd, sys::SOL_SOCKET, sys::SO_PRIORITY).unwrap(),
+            sys::TC_PRIO_INTERACTIVE
+        );
+
+        let chunk = vec![0xABu8; 300 * 1024]; // > 256 KB pushes flow straight to Stage 2
+        let mut sink = vec![0u8; 512 * 1024];
+
+        // 1. Flow #0 starts alone -> reaches Stage 2 solo -> gets FULL 128 KB kernel TCP_NOTSENT_LOWAT & Bulk prio 2!
+        flows[0].1.write_all(&chunk).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = flows[0].0.on_event(
+            false,
+            EPOLLIN,
+            None,
+            RelayMode::Splice,
+            true,
+            false,
+            &mut pool,
+            &vip_valve,
+            &mut scratch,
+            &metrics,
+            2,
+        );
+        let _ = flows[0].2.read(&mut sink);
+        assert_eq!(flows[0].0.vip_stage, 2);
+        assert_eq!(
+            sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
+            128 * 1024
+        );
+        assert_eq!(
+            sys::getsockopt_i32(flows[0].0.client_fd, sys::SOL_SOCKET, sys::SO_PRIORITY).unwrap(),
+            sys::TC_PRIO_BULK
+        );
+
+        // 2. Flows #1, #2, #3 join concurrently (4 active streams for the SAME OpenVPN VIP!)
+        for idx in 1..4 {
+            flows[idx].1.write_all(&chunk).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let _ = flows[idx].0.on_event(
+                false,
+                EPOLLIN,
+                None,
+                RelayMode::Splice,
+                true,
+                false,
+                &mut pool,
+                &vip_valve,
+                &mut scratch,
+                &metrics,
+                3,
+            );
+            let _ = flows[idx].2.read(&mut sink);
+        }
+        assert_eq!(vip_valve.snapshot(vip), (4, 4));
+        assert_eq!(
+            sys::getsockopt_i32(flows[3].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
+            32 * 1024
+        );
+
+        // Flow #0 transfers another 160 KB -> hits 128 KB re-check milestone and tightens down 128 KB -> 32 KB!
+        flows[0].1.write_all(&vec![0xCDu8; 160 * 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let _ = flows[0].0.on_event(
+            false,
+            EPOLLIN,
+            None,
+            RelayMode::Splice,
+            true,
+            false,
+            &mut pool,
+            &vip_valve,
+            &mut scratch,
+            &metrics,
+            4,
+        );
+        let _ = flows[0].2.read(&mut sink);
+        assert_eq!(
+            sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
+            32 * 1024
+        );
+        assert!(metrics.vip_multi_throttles.load() >= 1);
+
+        // 3. Flows #1, #2, #3 close -> Flow #0 transfers another 160 KB and automatically recovers FULL 128 KB!
+        for _ in 0..3 {
+            let (c, uw, cr) = flows.pop().unwrap();
+            drop(uw);
+            drop(cr);
+            c.close(&mut pool, &vip_valve, &metrics);
+        }
+        assert_eq!(vip_valve.snapshot(vip), (1, 1));
+
+        flows[0].1.write_all(&vec![0xEFu8; 160 * 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let _ = flows[0].0.on_event(
+            false,
+            EPOLLIN,
+            None,
+            RelayMode::Splice,
+            true,
+            false,
+            &mut pool,
+            &vip_valve,
+            &mut scratch,
+            &metrics,
+            5,
+        );
+        let _ = flows[0].2.read(&mut sink);
+        assert_eq!(
+            sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
+            128 * 1024
+        );
+
+        // 4. Close last flow -> zero leak!
+        let (c0, uw0, cr0) = flows.pop().unwrap();
+        drop(uw0);
+        drop(cr0);
+        c0.close(&mut pool, &vip_valve, &metrics);
+        assert_eq!(vip_valve.snapshot(vip), (0, 0));
+        assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.vip_bulk_streams.load(Ordering::Relaxed), 0);
     }
 }
