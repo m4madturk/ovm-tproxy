@@ -82,7 +82,7 @@ ovm-tproxy run -c /etc/sing-box/config.json \
 curl -s http://127.0.0.1:9090/metrics
 ```
 
-Returns active/total TCP & UDP connections, `tcp_pipelined`, `tcp_early_bytes`, `tcp_promoted_splice`, `dns_cache_hits`/`dns_cache_hit_pct`, `dns_mux_queries`, `zero_copy_pct`, pipe pool stats, `tcp_half_closed_swept`, RSS memory, and open FDs.
+Returns active/total TCP & UDP connections, `tcp_pipelined`, `tcp_early_bytes`, `tcp_promoted_splice`, `dns_cache_hits`/`dns_cache_hit_pct`, `dns_mux_queries`, `zero_copy_pct`, pipe pool stats, `vip_active_streams`/`vip_bulk_streams`, live `ovpn_online`/`v2ray_online` subscriber counts, `tcp_half_closed_swept`, RSS memory, and open FDs.
 
 ### Systemd Deployment
 
