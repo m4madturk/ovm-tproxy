@@ -815,8 +815,8 @@ fn sweep_idle(
     }
 
     let mut expired_tcp = Vec::new();
-    for (idx, entry) in tcp_slab.entries.iter().enumerate() {
-        if let Some(ref c) = entry.value {
+    for (idx, entry) in tcp_slab.entries.iter_mut().enumerate() {
+        if let Some(ref mut c) = entry.value {
             let (limit, is_hc) = if c.state != TcpState::Relaying {
                 (15, false)
             } else if c.is_half_closed() {
@@ -826,6 +826,9 @@ fn sweep_idle(
             };
             if now_sec.saturating_sub(c.last_activity_sec) >= limit {
                 expired_tcp.push((idx as u32, entry.generation, is_hc));
+            } else {
+                // Release VipValve slot on open HTTP/2 keep-alive tabs idle for >= 5s!
+                c.maybe_park_idle_vip(now_sec, vip_valve, metrics);
             }
         }
     }

@@ -24,7 +24,7 @@ use crate::sys::{
 };
 use crate::vip_valve::{
     VipValve, LOWAT_HYSTERESIS_BYTES, STAGE1_ACTIVE_BYTES, STAGE2_BULK_BYTES,
-    VALVE_RECHECK_STEP_BYTES,
+    VALVE_IDLE_PARK_SEC, VALVE_RECHECK_STEP_BYTES,
 };
 
 const FAIRNESS_BUDGET: usize = 512 * 1024;
@@ -158,6 +158,7 @@ pub struct TcpConn {
     pub u2c: HalfDir,
     pub created_sec: u64,
     pub last_activity_sec: u64,
+    pub last_u2c_active_sec: u64,
     // Preserves client early data across a Standby socket retry until Hub confirms [0x4F, 0x00]
     early_saved: Vec<u8>,
     hs_buf: [u8; 520],
@@ -214,6 +215,7 @@ impl TcpConn {
             u2c: HalfDir::new(start_splice),
             created_sec: now_sec,
             last_activity_sec: now_sec,
+            last_u2c_active_sec: now_sec,
             early_saved: Vec::new(),
             hs_buf: [0u8; 520],
             hs_pos: 0,
@@ -230,6 +232,17 @@ impl TcpConn {
             && (self.c2u.total_bytes > 0
                 || self.c2u.copy_stream_bytes > 0
                 || self.state != TcpState::Relaying)
+    }
+
+    /// Automatically release `VipValve` active/bulk slot on persistent HTTP/2 & TLS keep-alive
+    /// sockets that have been silent (`0` download bytes) for `>= 5s` so background tabs never
+    /// count against a user's active Speedtest or video download!
+    #[inline]
+    pub fn maybe_park_idle_vip(&mut self, now_sec: u64, vip_valve: &VipValve, metrics: &Metrics) {
+        if self.vip_stage > 0 && now_sec.saturating_sub(self.last_u2c_active_sec) >= VALVE_IDLE_PARK_SEC {
+            vip_valve.release(self.client_ip, self.vip_stage, metrics);
+            self.vip_stage = 0;
+        }
     }
 
     #[inline]
@@ -267,7 +280,8 @@ impl TcpConn {
             }
         }
         if self.state == TcpState::Relaying {
-            return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics);
+            let now_sec = self.last_activity_sec;
+            return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics, now_sec);
         }
         Step::Keep
     }
@@ -311,7 +325,7 @@ impl TcpConn {
                 self.c2u.cleanup(pool, metrics);
                 self.c2u.copy_buf.clear();
                 self.c2u.copy_pos = 0;
-                return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics);
+                return self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics, now_sec);
             }
             return Step::Close;
         }
@@ -356,7 +370,7 @@ impl TcpConn {
             self.u_write = true;
         }
 
-        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics, now_sec)
     }
 
     /// Resume a connection that hit `FAIRNESS_BUDGET` on the previous tick.
@@ -375,9 +389,10 @@ impl TcpConn {
         if self.state != TcpState::Relaying {
             return Step::Keep;
         }
-        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics)
+        self.drive_relay(relay_mode, client_quickack, pool, vip_valve, scratch, metrics, now_sec)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drive_relay(
         &mut self,
         relay_mode: RelayMode,
@@ -386,9 +401,11 @@ impl TcpConn {
         vip_valve: &VipValve,
         scratch: &mut [u8],
         metrics: &Metrics,
+        now_sec: u64,
     ) -> Step {
         let mut need_resched = false;
         let auto_promote = relay_mode == RelayMode::Auto;
+        let prev_u2c_bytes = self.u2c.total_bytes;
 
         // Propagate any early EOF observed during 0-RTT early-data read or cushion absorb once drained
         if self.c2u.eof_in && !self.c2u.has_pending() && !self.c2u.shut_out {
@@ -524,27 +541,42 @@ impl TcpConn {
             }
         }
 
-        // Per-VIP Adaptive Tunnel Valve (`v0.12.0`):
+        // Per-VIP High-BDP Adaptive Tunnel Valve (`v0.12.1`):
         //   - Stage 0 (< 32 KB): Express Band 0 (`TC_PRIO_INTERACTIVE = 6`) for instant TLS/chat/web handshakes.
-        //   - Stage 1 (>= 32 KB): Registers active download on VIP, moves to Normal Band 1 (`TC_PRIO_BESTEFFORT`),
-        //     and dynamically divides the VIP's 128 KB tunnel budget across concurrent active streams (`128KB / N`).
-        //   - Stage 2 (>= 256 KB): Registers heavy bulk stream on VIP, moves to Bulk Band 2 (`TC_PRIO_BULK = 2`),
-        //     grants solo stream full 128 KB lowat or throttles parallel streams down to `16..64 KB` each!
-        //   - Re-evaluates every 128 KB so streams tighten when sibling downloads join and widen when they close.
+        //   - Stage 1/2 (>= 32 KB / >= 256 KB): Normal Fair Band 1 (`TC_PRIO_BESTEFFORT = 0`) — NEVER `TC_PRIO_BULK`,
+        //     so downloads & Speedtests compete fairly across shared `tun*`!
+        //   - High-BDP Budget: `256 KB` solo, `512 KB / N` multi-stream (`64 KB` floor -> full 100+ Mbps Speedtest!).
+        //   - Idle Keep-Alive Auto-Park: only counts streams actively moving `u2c` bytes (parks after 5s idle).
         let u2c_bytes = self.u2c.total_bytes;
-        if self.vip_stage == 0 && u2c_bytes >= STAGE1_ACTIVE_BYTES {
-            let (a, _) = vip_valve.enter_stage1(self.client_ip, metrics);
-            self.vip_stage = 1;
-            sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BESTEFFORT);
-            self.sync_vip_lowat(a, metrics);
-            self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
+        let moved_u2c = u2c_bytes > prev_u2c_bytes;
+        if moved_u2c {
+            self.last_u2c_active_sec = now_sec;
         }
-        if self.vip_stage == 1 && u2c_bytes >= STAGE2_BULK_BYTES {
+        if self.vip_stage == 0 && moved_u2c && u2c_bytes >= STAGE1_ACTIVE_BYTES {
+            if u2c_bytes >= STAGE2_BULK_BYTES {
+                let (a, _) = vip_valve.reenter_stage2(self.client_ip, metrics);
+                self.vip_stage = 2;
+                if !self.u2c.bulk_lowat_applied {
+                    self.u2c.bulk_lowat_applied = true;
+                    metrics.bulk_lowat_upgrades.inc(1);
+                }
+                sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BESTEFFORT);
+                self.sync_vip_lowat(a, metrics);
+            } else {
+                let (a, _) = vip_valve.enter_stage1(self.client_ip, metrics);
+                self.vip_stage = 1;
+                sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BESTEFFORT);
+                self.sync_vip_lowat(a, metrics);
+            }
+            self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
+        } else if self.vip_stage == 1 && u2c_bytes >= STAGE2_BULK_BYTES {
             let (a, _) = vip_valve.enter_stage2(self.client_ip, metrics);
             self.vip_stage = 2;
-            self.u2c.bulk_lowat_applied = true;
-            sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BULK);
-            metrics.bulk_lowat_upgrades.inc(1);
+            if !self.u2c.bulk_lowat_applied {
+                self.u2c.bulk_lowat_applied = true;
+                metrics.bulk_lowat_upgrades.inc(1);
+            }
+            sys::set_socket_priority(self.client_fd, sys::TC_PRIO_BESTEFFORT);
             self.sync_vip_lowat(a, metrics);
             self.next_valve_check_bytes = u2c_bytes.saturating_add(VALVE_RECHECK_STEP_BYTES);
         } else if self.vip_stage > 0 && u2c_bytes >= self.next_valve_check_bytes {
@@ -2284,7 +2316,7 @@ mod tests {
         let chunk = vec![0xABu8; 300 * 1024]; // > 256 KB pushes flow straight to Stage 2
         let mut sink = vec![0u8; 512 * 1024];
 
-        // 1. Flow #0 starts alone -> reaches Stage 2 solo -> gets FULL 128 KB kernel TCP_NOTSENT_LOWAT & Bulk prio 2!
+        // 1. Flow #0 starts alone -> reaches Stage 2 solo -> gets FULL 256 KB kernel TCP_NOTSENT_LOWAT & Fair BestEffort prio 0!
         flows[0].1.write_all(&chunk).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let _ = flows[0].0.on_event(
@@ -2304,14 +2336,14 @@ mod tests {
         assert_eq!(flows[0].0.vip_stage, 2);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            128 * 1024
+            256 * 1024
         );
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::SOL_SOCKET, sys::SO_PRIORITY).unwrap(),
-            sys::TC_PRIO_BULK
+            sys::TC_PRIO_BESTEFFORT
         );
 
-        // 2. Flows #1, #2, #3 join concurrently (4 active streams for the SAME OpenVPN VIP!)
+        // 2. Flows #1, #2, #3 join concurrently (4 active streams -> 512KB / 4 = 128 KB each!)
         for idx in 1..4 {
             flows[idx].1.write_all(&chunk).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(3));
@@ -2333,10 +2365,10 @@ mod tests {
         assert_eq!(vip_valve.snapshot(vip), (4, 4));
         assert_eq!(
             sys::getsockopt_i32(flows[3].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            32 * 1024
+            128 * 1024
         );
 
-        // Flow #0 transfers another 160 KB -> hits 128 KB re-check milestone and tightens down 128 KB -> 32 KB!
+        // Flow #0 transfers another 160 KB -> hits 128 KB re-check milestone and adjusts 256 KB -> 128 KB!
         flows[0].1.write_all(&vec![0xCDu8; 160 * 1024]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let _ = flows[0].0.on_event(
@@ -2355,19 +2387,17 @@ mod tests {
         let _ = flows[0].2.read(&mut sink);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            32 * 1024
+            128 * 1024
         );
         assert!(metrics.vip_multi_throttles.load() >= 1);
 
-        // 3. Flows #1, #2, #3 close -> Flow #0 transfers another 160 KB and automatically recovers FULL 128 KB!
-        for _ in 0..3 {
-            let (c, uw, cr) = flows.pop().unwrap();
-            drop(uw);
-            drop(cr);
-            c.close(&mut pool, &vip_valve, &metrics);
+        // 3. Simulate Flows #1, #2, #3 going idle (HTTP/2 keep-alive tabs!) for 6s without closing -> auto-parks!
+        for idx in 1..4 {
+            flows[idx].0.maybe_park_idle_vip(10, &vip_valve, &metrics);
         }
         assert_eq!(vip_valve.snapshot(vip), (1, 1));
 
+        // Flow #0 remains active -> immediately recovers FULL 256 KB despite 3 open idle keep-alive sockets!
         flows[0].1.write_all(&vec![0xEFu8; 160 * 1024]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let _ = flows[0].0.on_event(
@@ -2381,19 +2411,20 @@ mod tests {
             &vip_valve,
             &mut scratch,
             &metrics,
-            5,
+            10,
         );
         let _ = flows[0].2.read(&mut sink);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            128 * 1024
+            256 * 1024
         );
 
-        // 4. Close last flow -> zero leak!
-        let (c0, uw0, cr0) = flows.pop().unwrap();
-        drop(uw0);
-        drop(cr0);
-        c0.close(&mut pool, &vip_valve, &metrics);
+        // 4. Close all 4 flows -> zero leak!
+        while let Some((c, uw, cr)) = flows.pop() {
+            drop(uw);
+            drop(cr);
+            c.close(&mut pool, &vip_valve, &metrics);
+        }
         assert_eq!(vip_valve.snapshot(vip), (0, 0));
         assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
         assert_eq!(metrics.vip_bulk_streams.load(Ordering::Relaxed), 0);

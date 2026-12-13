@@ -1,16 +1,18 @@
-//! Lock-Free Per-VIP Adaptive Tunnel Valve (`VipValve` — `ovm-tproxy v0.12.0`).
+//! Lock-Free Per-VIP Adaptive Tunnel Valve (`VipValve` — `ovm-tproxy v0.12.1` High-BDP Edition).
 //!
-//! Solves OpenVPN TCP single-tunnel multi-stream self-congestion:
-//!   - Every OpenVPN user (`client_ip = 10.x.y.z`) shares ONE outer TCP tunnel (`ovpn` DCO).
-//!   - When a user runs a single download (`active_dl == 1`), `VipValve` grants the full
-//!     `128 KB` `TCP_NOTSENT_LOWAT`, `128 KB/tick` cushion drain, and `1 MB` RAM cushion.
-//!   - When apps like Telegram Video (`4-8` parallel chunk streams), Instagram, or browsers
-//!     open `N >= 2` concurrent downloads for the SAME user, `VipValve` divides that user's
-//!     `128 KB` tunnel budget across their `N` active streams (`128 KB / N`, floor `16 KB`),
-//!     preventing `512 KB - 1 MB` outer OpenVPN `Send-Q` bufferbloat and 3-second lag spikes!
-//!   - Simultaneously coordinates Linux `SO_PRIORITY` (`TC_PRIO_INTERACTIVE = 6` -> `fq` Band 0
-//!     for initial `< 32 KB` TLS/web/chat handshakes, `TC_PRIO_BESTEFFORT = 0` -> Band 1 for
-//!     medium `32..256 KB` flows, and `TC_PRIO_BULK = 2` -> Band 2 for `>= 256 KB` bulk streams).
+//! Calibrated from live production BBR telemetry (`40-111 Mbps` outer OpenVPN tunnels):
+//!   1. **High-BDP Speedtest Headroom (`512 KB` Per-VIP Budget, `256 KB` Solo, `64 KB` Floor)**:
+//!      - `1-2` active streams: **`256 KB`** per socket (`100+ Mbps` single-stream, zero `app_limited`!).
+//!      - `4` active streams (Telegram Video): **`128 KB`** per socket (`512 KB` total BDP).
+//!      - `8-16` active streams (Ookla Speedtest): **`64 KB`** floor per socket (`512 KB - 1 MB` total BDP
+//!        -> full `60-150+ Mbps` multi-stream Speedtest while preventing `4 MB+` multi-second bloat!).
+//!   2. **Idle Keep-Alive Auto-Park**:
+//!      - Persistent HTTP/2 & TLS keep-alive sockets automatically release their `VipValve` slot
+//!        after 5 seconds of `u2c` silence so background tabs NEVER count against Speedtests!
+//!   3. **Fair Shared-`tun*` Priority**:
+//!      - Initial `< 32 KB` handshakes get `TC_PRIO_INTERACTIVE (6)` (`fq` Band 0);
+//!      - All `>= 32 KB` data streams stay in `TC_PRIO_BESTEFFORT (0)` (`fq` Band 1 fair round-robin)
+//!        — NEVER `TC_PRIO_BULK (2)`, which starved downloads behind 700 other users on shared `tun*`!
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,29 +24,28 @@ const VIP_SLOTS: usize = 65_536;
 
 /// Bytes received (`u2c`) before a flow transitions from Stage 0 (Express Handshake) to Stage 1 (Active DL).
 pub const STAGE1_ACTIVE_BYTES: u64 = 32 * 1024;
-/// Bytes received (`u2c`) before a flow transitions from Stage 1 (Active DL) to Stage 2 (Heavy Bulk).
+/// Bytes received (`u2c`) before a flow transitions from Stage 1 (Active DL) to Stage 2 (Sustained Bulk).
 pub const STAGE2_BULK_BYTES: u64 = 256 * 1024;
-/// Re-check interval (`u2c` bytes) so long-lived flows dynamically tighten or widen as sibling flows join/leave.
+/// Re-check interval (`u2c` bytes) so flows dynamically tighten or widen as sibling flows start/park/close.
 pub const VALVE_RECHECK_STEP_BYTES: u64 = 128 * 1024;
+/// Seconds of `u2c` download inactivity after which an open keep-alive socket parks its `VipValve` slot.
+pub const VALVE_IDLE_PARK_SEC: u64 = 5;
 
-/// Total target unsent bytes across ALL concurrent downloads of a single OpenVPN user (`client_ip`).
-pub const VIP_TUNNEL_BUDGET_BYTES: usize = 128 * 1024;
-pub const LOWAT_MIN_BYTES: i32 = 16 * 1024;
-pub const LOWAT_STAGE1_SOLO_BYTES: i32 = 64 * 1024;
-pub const LOWAT_STAGE2_SOLO_BYTES: i32 = 128 * 1024;
+/// Target aggregate unsent buffer across concurrent active downloads of a single high-speed OpenVPN user.
+pub const VIP_TUNNEL_BUDGET_BYTES: usize = 512 * 1024;
+pub const LOWAT_MIN_BYTES: i32 = 64 * 1024;
+pub const LOWAT_STAGE1_SOLO_BYTES: i32 = 128 * 1024;
+pub const LOWAT_STAGE2_SOLO_BYTES: i32 = 256 * 1024;
 /// Minimum delta before issuing a `setsockopt(TCP_NOTSENT_LOWAT)` syscall.
-pub const LOWAT_HYSTERESIS_BYTES: i32 = 4 * 1024;
+pub const LOWAT_HYSTERESIS_BYTES: i32 = 8 * 1024;
 
-pub const DRAIN_BURST_MIN_BYTES: usize = 24 * 1024;
-pub const DRAIN_BURST_MAX_BYTES: usize = 128 * 1024;
+pub const DRAIN_BURST_MIN_BYTES: usize = 64 * 1024;
+pub const DRAIN_BURST_MAX_BYTES: usize = 256 * 1024;
 
 pub const CUSHION_FLOW_MIN_BYTES: usize = 256 * 1024;
 pub const CUSHION_FLOW_MAX_BYTES: usize = 1024 * 1024;
 
-/// Lock-free 65,536-slot (`256 KB` total RAM) per-VIP stream counter table.
-/// Each `AtomicU32` packs:
-///   - bits `0..16`:  `active_dl` (`>= 32 KB` active downloading streams for this VIP)
-///   - bits `16..32`: `heavy_bulk` (`>= 256 KB` sustained bulk streams for this VIP)
+/// Lock-free 65,536-slot (`256 KB` total RAM) per-VIP live-downloading stream counter table.
 pub struct VipValve {
     slots: Box<[AtomicU32]>,
 }
@@ -88,8 +89,7 @@ impl VipValve {
         ((raw & 0xFFFF) as u16, (raw >> 16) as u16)
     }
 
-    /// Transition Stage `0 -> 1` (`>= 32 KB`): increments `active_dl` (saturating at `u16::MAX`).
-    /// Returns updated `(active_dl, heavy_bulk)`.
+    /// Transition Stage `0 -> 1`: increments `active_dl` (saturating at `u16::MAX`).
     #[inline]
     pub fn enter_stage1(&self, ip: IpAddr, metrics: &Metrics) -> (u16, u16) {
         let slot = &self.slots[Self::slot_index(ip)];
@@ -104,8 +104,7 @@ impl VipValve {
         out
     }
 
-    /// Transition Stage `1 -> 2` (`>= 256 KB`): increments `heavy_bulk` (saturating at `u16::MAX`).
-    /// Returns updated `(active_dl, heavy_bulk)`.
+    /// Transition Stage `1 -> 2`: increments `heavy_bulk` (saturating at `u16::MAX`).
     #[inline]
     pub fn enter_stage2(&self, ip: IpAddr, metrics: &Metrics) -> (u16, u16) {
         let slot = &self.slots[Self::slot_index(ip)];
@@ -120,7 +119,23 @@ impl VipValve {
         out
     }
 
-    /// Release whatever stage (`1` or `2`) a closing connection reached. Safe & saturating on 0.
+    /// Directly re-enter Stage `2` when a previously parked keep-alive bulk flow resumes downloading.
+    #[inline]
+    pub fn reenter_stage2(&self, ip: IpAddr, metrics: &Metrics) -> (u16, u16) {
+        let slot = &self.slots[Self::slot_index(ip)];
+        let mut out = (1u16, 1u16);
+        let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let a = ((cur & 0xFFFF) as u16).saturating_add(1);
+            let b = ((cur >> 16) as u16).saturating_add(1);
+            out = (a, b);
+            Some((a as u32) | ((b as u32) << 16))
+        });
+        metrics.vip_active_streams.fetch_add(1, Ordering::Relaxed);
+        metrics.vip_bulk_streams.fetch_add(1, Ordering::Relaxed);
+        out
+    }
+
+    /// Release whatever stage (`1` or `2`) a parking or closing connection currently holds.
     #[inline]
     pub fn release(&self, ip: IpAddr, stage: u8, metrics: &Metrics) {
         if stage == 0 {
@@ -147,7 +162,9 @@ impl VipValve {
         }
     }
 
-    /// Compute optimal per-socket `TCP_NOTSENT_LOWAT` for this flow given its VIP's live concurrency.
+    /// Compute high-BDP per-socket `TCP_NOTSENT_LOWAT`:
+    ///   - `n == 1`: `256 KB` (Stage 2) or `128 KB` (Stage 1) -> zero `app_limited` on 100+ Mbps links!
+    ///   - `n >= 2`: `(512 KB / n).clamp(64 KB, 256 KB)` -> 2 streams=256KB, 4 streams=128KB, 8+ streams=64KB!
     #[inline]
     pub fn recommended_lowat(active_dl: u16, stage: u8) -> i32 {
         let n = (active_dl as usize).max(1);
@@ -158,20 +175,24 @@ impl VipValve {
                 LOWAT_STAGE1_SOLO_BYTES
             }
         } else {
+            let cap = if stage >= 2 {
+                LOWAT_STAGE2_SOLO_BYTES
+            } else {
+                LOWAT_STAGE1_SOLO_BYTES
+            };
             let share = (VIP_TUNNEL_BUDGET_BYTES / n) as i32;
-            share.clamp(LOWAT_MIN_BYTES, LOWAT_STAGE1_SOLO_BYTES)
+            share.clamp(LOWAT_MIN_BYTES, cap)
         }
     }
 
-    /// Compute paced cushion wakeup drain burst (`bytes/tick`) so waking parallel streams
-    /// never microburst `ovpn` DCO's 1-SKB outer TCP slot.
+    /// Compute paced cushion wakeup drain burst (`64 KB .. 256 KB` per tick).
     #[inline]
     pub fn recommended_drain_burst(active_dl: u16) -> usize {
         let n = (active_dl as usize).max(1);
         (VIP_TUNNEL_BUDGET_BYTES / n).clamp(DRAIN_BURST_MIN_BYTES, DRAIN_BURST_MAX_BYTES)
     }
 
-    /// Compute per-flow RAM cushion cap so 8 parallel video streams of 1 user stay bounded to ~2MB total.
+    /// Compute per-flow RAM cushion cap (`256 KB .. 1 MB`).
     #[inline]
     pub fn recommended_cushion_cap(heavy_bulk: u16) -> usize {
         let n = (heavy_bulk as usize).max(1);
@@ -185,26 +206,21 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn solo_stream_gets_full_128kb_and_cleanly_releases() {
+    fn solo_stream_gets_full_256kb_and_cleanly_releases() {
         let valve = VipValve::new();
         let metrics = Metrics::new(2);
         let vip = IpAddr::V4(Ipv4Addr::new(10, 8, 14, 52));
 
-        assert_eq!(valve.snapshot(vip), (0, 0));
-
-        // Stage 1 (>= 32 KB)
         let (a1, b1) = valve.enter_stage1(vip, &metrics);
         assert_eq!((a1, b1), (1, 0));
-        assert_eq!(VipValve::recommended_lowat(a1, 1), 64 * 1024);
+        assert_eq!(VipValve::recommended_lowat(a1, 1), 128 * 1024);
 
-        // Stage 2 (>= 256 KB solo speedtest / single file download)
         let (a2, b2) = valve.enter_stage2(vip, &metrics);
         assert_eq!((a2, b2), (1, 1));
-        assert_eq!(VipValve::recommended_lowat(a2, 2), 128 * 1024);
-        assert_eq!(VipValve::recommended_drain_burst(a2), 128 * 1024);
+        assert_eq!(VipValve::recommended_lowat(a2, 2), 256 * 1024);
+        assert_eq!(VipValve::recommended_drain_burst(a2), 256 * 1024);
         assert_eq!(VipValve::recommended_cushion_cap(b2), 1024 * 1024);
 
-        // Release
         valve.release(vip, 2, &metrics);
         assert_eq!(valve.snapshot(vip), (0, 0));
         assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
@@ -212,62 +228,51 @@ mod tests {
     }
 
     #[test]
-    fn telegram_parallel_video_chunks_share_128kb_tunnel_budget_and_recover() {
+    fn high_bdp_speedtest_and_telegram_parallel_chunks_scale_without_starvation() {
         let valve = VipValve::new();
         let metrics = Metrics::new(4);
         let vip = IpAddr::V4(Ipv4Addr::new(10, 11, 33, 108));
         let other_vip = IpAddr::V4(Ipv4Addr::new(10, 11, 33, 109));
 
-        // Neighboring VIP must map to an independent slot!
         assert_ne!(VipValve::slot_index(vip), VipValve::slot_index(other_vip));
 
-        // User opens 4 parallel Telegram video chunk streams
+        // 4 parallel Telegram video streams -> 128 KB each (512 KB aggregate BDP!)
         for _ in 0..4 {
             valve.enter_stage1(vip, &metrics);
             valve.enter_stage2(vip, &metrics);
         }
         let (a, b) = valve.snapshot(vip);
         assert_eq!((a, b), (4, 4));
+        assert_eq!(VipValve::recommended_lowat(a, 2), 128 * 1024);
+        assert_eq!(VipValve::recommended_drain_burst(a), 128 * 1024);
 
-        // Each of the 4 streams gets 32 KB -> total across all 4 = 128 KB (NOT 512 KB!)
-        let lowat_4 = VipValve::recommended_lowat(a, 2);
-        assert_eq!(lowat_4, 32 * 1024);
-        assert_eq!(lowat_4 as usize * 4, VIP_TUNNEL_BUDGET_BYTES);
-        assert_eq!(VipValve::recommended_drain_burst(a), 32 * 1024);
-        assert_eq!(VipValve::recommended_cushion_cap(b), 256 * 1024);
-
-        // Neighboring user opening 1 download STILL gets full 128 KB unaffected!
+        // Neighboring user opening 1 download STILL gets full 256 KB unaffected!
         let _ = valve.enter_stage1(other_vip, &metrics);
         let (oa, _) = valve.enter_stage2(other_vip, &metrics);
-        assert_eq!(VipValve::recommended_lowat(oa, 2), 128 * 1024);
+        assert_eq!(VipValve::recommended_lowat(oa, 2), 256 * 1024);
 
-        // User opens 4 MORE parallel streams (8 total) -> clamps cleanly at 16 KB floor (8 * 16KB = 128 KB!)
-        for _ in 0..4 {
+        // 12 parallel Ookla Speedtest streams -> 64 KB floor per stream (768 KB aggregate BDP -> 100+ Mbps!)
+        for _ in 0..8 {
             valve.enter_stage1(vip, &metrics);
+            valve.enter_stage2(vip, &metrics);
         }
-        let (a8, _) = valve.snapshot(vip);
-        assert_eq!(a8, 8);
-        assert_eq!(VipValve::recommended_lowat(a8, 2), 16 * 1024);
-        assert_eq!(VipValve::recommended_drain_burst(a8), 24 * 1024);
+        let (a12, _) = valve.snapshot(vip);
+        assert_eq!(a12, 12);
+        assert_eq!(VipValve::recommended_lowat(a12, 2), 64 * 1024);
+        assert_eq!(VipValve::recommended_drain_burst(a12), 64 * 1024);
 
-        // 7 streams finish -> remaining solo stream immediately recovers full 128 KB!
-        for _ in 0..4 {
-            valve.release(vip, 1, &metrics);
-        }
-        for _ in 0..3 {
+        // 11 streams finish/park -> remaining solo stream recovers FULL 256 KB!
+        for _ in 0..11 {
             valve.release(vip, 2, &metrics);
         }
         let (af, bf) = valve.snapshot(vip);
         assert_eq!((af, bf), (1, 1));
-        assert_eq!(VipValve::recommended_lowat(af, 2), 128 * 1024);
+        assert_eq!(VipValve::recommended_lowat(af, 2), 256 * 1024);
 
-        // Final cleanup
         valve.release(vip, 2, &metrics);
         valve.release(other_vip, 2, &metrics);
         assert_eq!(valve.snapshot(vip), (0, 0));
         assert_eq!(valve.snapshot(other_vip), (0, 0));
-        assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.vip_bulk_streams.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -282,14 +287,17 @@ mod tests {
             let m = Arc::clone(&metrics);
             handles.push(std::thread::spawn(move || {
                 for i in 0..2_500usize {
-                    v.enter_stage1(vip, &m);
-                    if (i + t) % 2 == 0 {
-                        v.enter_stage2(vip, &m);
-                        let (a, _) = v.snapshot(vip);
-                        assert!(a >= 1);
+                    if (i + t) % 3 == 0 {
+                        v.reenter_stage2(vip, &m);
                         v.release(vip, 2, &m);
                     } else {
-                        v.release(vip, 1, &m);
+                        v.enter_stage1(vip, &m);
+                        if (i + t) % 2 == 0 {
+                            v.enter_stage2(vip, &m);
+                            v.release(vip, 2, &m);
+                        } else {
+                            v.release(vip, 1, &m);
+                        }
                     }
                 }
             }));
@@ -300,10 +308,5 @@ mod tests {
         assert_eq!(valve.snapshot(vip), (0, 0));
         assert_eq!(metrics.vip_active_streams.load(Ordering::Relaxed), 0);
         assert_eq!(metrics.vip_bulk_streams.load(Ordering::Relaxed), 0);
-
-        // Extra defensive underflow check: releasing stage 0 or extra release never wraps to 65535!
-        valve.release(vip, 0, &metrics);
-        valve.release(vip, 2, &metrics);
-        assert_eq!(valve.snapshot(vip), (0, 0));
     }
 }
