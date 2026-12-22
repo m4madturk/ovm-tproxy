@@ -32,10 +32,15 @@ pub const VALVE_RECHECK_STEP_BYTES: u64 = 128 * 1024;
 pub const VALVE_IDLE_PARK_SEC: u64 = 5;
 
 /// Target aggregate unsent buffer across concurrent active downloads of a single high-speed OpenVPN user.
-pub const VIP_TUNNEL_BUDGET_BYTES: usize = 512 * 1024;
+/// Calibrated on Linux 7.0 `ovpn-dco` TCP + Iran LTE (`50ms + jitter + 2.2% loss + 1288 outer MSS`):
+///   - `1` active stream (Fast.com solo / Telegram): `384 KB` (`Stage 2`) / `192 KB` (`Stage 1`) -> zero `app_limited`!
+///   - `4` active streams (Telegram parallel chunks): `192 KB` per stream (`768 KB` total BDP).
+///   - `8` active streams (Ookla/Fast.com Speedtest): `96 KB` per stream (`768 KB` total BDP -> 90.6% of outer physical ceiling!).
+///   - `12+` active streams: `64 KB` floor per stream.
+pub const VIP_TUNNEL_BUDGET_BYTES: usize = 768 * 1024;
 pub const LOWAT_MIN_BYTES: i32 = 64 * 1024;
-pub const LOWAT_STAGE1_SOLO_BYTES: i32 = 128 * 1024;
-pub const LOWAT_STAGE2_SOLO_BYTES: i32 = 256 * 1024;
+pub const LOWAT_STAGE1_SOLO_BYTES: i32 = 192 * 1024;
+pub const LOWAT_STAGE2_SOLO_BYTES: i32 = 384 * 1024;
 /// Minimum delta before issuing a `setsockopt(TCP_NOTSENT_LOWAT)` syscall.
 pub const LOWAT_HYSTERESIS_BYTES: i32 = 8 * 1024;
 
@@ -206,18 +211,18 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn solo_stream_gets_full_256kb_and_cleanly_releases() {
+    fn solo_stream_gets_full_384kb_and_cleanly_releases() {
         let valve = VipValve::new();
         let metrics = Metrics::new(2);
         let vip = IpAddr::V4(Ipv4Addr::new(10, 8, 14, 52));
 
         let (a1, b1) = valve.enter_stage1(vip, &metrics);
         assert_eq!((a1, b1), (1, 0));
-        assert_eq!(VipValve::recommended_lowat(a1, 1), 128 * 1024);
+        assert_eq!(VipValve::recommended_lowat(a1, 1), 192 * 1024);
 
         let (a2, b2) = valve.enter_stage2(vip, &metrics);
         assert_eq!((a2, b2), (1, 1));
-        assert_eq!(VipValve::recommended_lowat(a2, 2), 256 * 1024);
+        assert_eq!(VipValve::recommended_lowat(a2, 2), 384 * 1024);
         assert_eq!(VipValve::recommended_drain_burst(a2), 256 * 1024);
         assert_eq!(VipValve::recommended_cushion_cap(b2), 1024 * 1024);
 
@@ -236,23 +241,33 @@ mod tests {
 
         assert_ne!(VipValve::slot_index(vip), VipValve::slot_index(other_vip));
 
-        // 4 parallel Telegram video streams -> 128 KB each (512 KB aggregate BDP!)
+        // 4 parallel Telegram video streams -> 192 KB each (768 KB aggregate BDP!)
         for _ in 0..4 {
             valve.enter_stage1(vip, &metrics);
             valve.enter_stage2(vip, &metrics);
         }
         let (a, b) = valve.snapshot(vip);
         assert_eq!((a, b), (4, 4));
-        assert_eq!(VipValve::recommended_lowat(a, 2), 128 * 1024);
-        assert_eq!(VipValve::recommended_drain_burst(a), 128 * 1024);
+        assert_eq!(VipValve::recommended_lowat(a, 2), 192 * 1024);
+        assert_eq!(VipValve::recommended_drain_burst(a), 192 * 1024);
 
-        // Neighboring user opening 1 download STILL gets full 256 KB unaffected!
+        // Neighboring user opening 1 download STILL gets full 384 KB unaffected!
         let _ = valve.enter_stage1(other_vip, &metrics);
         let (oa, _) = valve.enter_stage2(other_vip, &metrics);
-        assert_eq!(VipValve::recommended_lowat(oa, 2), 256 * 1024);
+        assert_eq!(VipValve::recommended_lowat(oa, 2), 384 * 1024);
 
-        // 12 parallel Ookla Speedtest streams -> 64 KB floor per stream (768 KB aggregate BDP -> 100+ Mbps!)
-        for _ in 0..8 {
+        // 8 parallel Ookla/Fast.com Speedtest streams -> 96 KB each (768 KB aggregate BDP!)
+        for _ in 0..4 {
+            valve.enter_stage1(vip, &metrics);
+            valve.enter_stage2(vip, &metrics);
+        }
+        let (a8, _) = valve.snapshot(vip);
+        assert_eq!(a8, 8);
+        assert_eq!(VipValve::recommended_lowat(a8, 2), 96 * 1024);
+        assert_eq!(VipValve::recommended_drain_burst(a8), 96 * 1024);
+
+        // 12 parallel Speedtest streams -> 64 KB floor per stream (768 KB aggregate BDP!)
+        for _ in 0..4 {
             valve.enter_stage1(vip, &metrics);
             valve.enter_stage2(vip, &metrics);
         }
@@ -261,13 +276,13 @@ mod tests {
         assert_eq!(VipValve::recommended_lowat(a12, 2), 64 * 1024);
         assert_eq!(VipValve::recommended_drain_burst(a12), 64 * 1024);
 
-        // 11 streams finish/park -> remaining solo stream recovers FULL 256 KB!
+        // 11 streams finish/park -> remaining solo stream recovers FULL 384 KB!
         for _ in 0..11 {
             valve.release(vip, 2, &metrics);
         }
         let (af, bf) = valve.snapshot(vip);
         assert_eq!((af, bf), (1, 1));
-        assert_eq!(VipValve::recommended_lowat(af, 2), 256 * 1024);
+        assert_eq!(VipValve::recommended_lowat(af, 2), 384 * 1024);
 
         valve.release(vip, 2, &metrics);
         valve.release(other_vip, 2, &metrics);

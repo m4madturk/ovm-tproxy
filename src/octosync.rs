@@ -77,11 +77,12 @@ impl SyncState {
 
 pub fn spawn_octosync_agent(
     upstream: Socks5Upstream,
+    telemetry_only: bool,
     dns_cache: Arc<SharedDnsCache>,
     sync_state: Arc<SyncState>,
     metrics: Arc<Metrics>,
     shutdown: Arc<AtomicBool>,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     let edge_name = read_hostname();
     std::thread::Builder::new()
         .name("ovm-octosync".into())
@@ -93,6 +94,7 @@ pub fn spawn_octosync_agent(
                 match run_sync_session(
                     &upstream,
                     &edge_name,
+                    telemetry_only,
                     &dns_cache,
                     &sync_state,
                     &metrics,
@@ -116,14 +118,16 @@ pub fn spawn_octosync_agent(
             sync_state.reset_on_disconnect();
             metrics.octosync_connected.store(false, Ordering::Relaxed);
         })
-        .ok();
+        .ok()
 }
 
 /// Returns `Err(true)` if remote does not support OctoSync (backoff 15s silently),
 /// or `Err(false)` on transient disconnect (fast reconnect).
+#[allow(clippy::too_many_arguments)]
 fn run_sync_session(
     upstream: &Socks5Upstream,
     edge_name: &str,
+    telemetry_only: bool,
     dns_cache: &SharedDnsCache,
     sync_state: &SyncState,
     metrics: &Metrics,
@@ -136,7 +140,7 @@ fn run_sync_session(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let mut hello = Vec::with_capacity(128);
-    octolink::encode_os_hello(upstream, edge_name, &mut hello);
+    octolink::encode_os_hello(upstream, edge_name, telemetry_only, &mut hello);
     stream.write_all(&hello).map_err(|_| false)?;
 
     let mut ack = [0u8; 2];
@@ -216,7 +220,7 @@ fn run_sync_session(
                         sync_state.hub_dns_entries.store(hdns, Ordering::Relaxed);
                     }
                 }
-                SYNC_DNS_A => {
+                SYNC_DNS_A if !telemetry_only => {
                     // [u32 ttl][u8 cnt][4*cnt IPv4][u8 dlen][dom]
                     if payload.len() >= 7 {
                         let ttl = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -239,7 +243,7 @@ fn run_sync_session(
                         }
                     }
                 }
-                SYNC_DNS_WIRE => {
+                SYNC_DNS_WIRE if !telemetry_only => {
                     // [u32 ttl][u16 qtype][u8 flags(bit0=do,bit1=edns)][u8 qnlen][qname][u16 wlen][wire]
                     if payload.len() >= 12 {
                         let ttl = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);

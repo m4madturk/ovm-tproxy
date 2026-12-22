@@ -693,8 +693,8 @@ impl DnsMux {
             metrics.socks_errors.inc(1);
             return false;
         };
-        // Persistent shared DNS relay socket gets a generous 512 KB buffer
-        let Ok(relay_fd) = sys::create_udp_socket(upstream.addr.is_ipv6(), 512 * 1024) else {
+        // Persistent shared DNS relay socket gets a 4 MB shock-absorber buffer (`SO_RCVBUFFORCE`)
+        let Ok(relay_fd) = sys::create_udp_socket(upstream.addr.is_ipv6(), 4 * 1024 * 1024) else {
             sys::close_fd(ctrl_fd);
             return false;
         };

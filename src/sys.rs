@@ -32,6 +32,8 @@ pub const SO_RCVBUF: i32 = 8;
 pub const SO_KEEPALIVE: i32 = 9;
 pub const SO_PRIORITY: i32 = 12;
 pub const SO_REUSEPORT: i32 = 15;
+pub const SO_SNDBUFFORCE: i32 = 32;
+pub const SO_RCVBUFFORCE: i32 = 33;
 
 // Linux <linux/pkt_sched.h> skb->priority bands (mapped natively by sch_fq priomap!)
 pub const TC_PRIO_BESTEFFORT: i32 = 0; // fq band 1 (normal 3x weight)
@@ -342,6 +344,9 @@ impl ClientTcpTuning {
         if self.notsent_lowat > 0 {
             let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, self.notsent_lowat as i32);
         }
+        if self.maxseg >= 536 {
+            let _ = setsockopt_i32(fd, IPPROTO_TCP, TCP_MAXSEG, self.maxseg as i32);
+        }
         // Start every fresh connection in Express Band 0 (TLS handshake / HTTP request / chat)
         // until VipValve classifies it at >= 32 KB!
         set_socket_priority(fd, TC_PRIO_INTERACTIVE);
@@ -370,6 +375,20 @@ pub fn getsockopt_i32(fd: i32, level: i32, opt: i32) -> Result<i32, i32> {
 #[inline]
 pub fn get_so_error(fd: i32) -> i32 {
     getsockopt_i32(fd, SOL_SOCKET, SO_ERROR).unwrap_or_else(|e| e)
+}
+
+#[inline]
+pub fn tune_udp_buffers(fd: i32, buf_size: usize) {
+    if buf_size == 0 {
+        return;
+    }
+    let sz = buf_size.min(16 * 1024 * 1024) as i32;
+    if setsockopt_i32(fd, SOL_SOCKET, SO_RCVBUFFORCE, sz).is_err() {
+        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_RCVBUF, sz);
+    }
+    if setsockopt_i32(fd, SOL_SOCKET, SO_SNDBUFFORCE, sz).is_err() {
+        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_SNDBUF, sz);
+    }
 }
 
 #[inline]
@@ -590,7 +609,7 @@ pub fn create_tproxy_tcp_listener(
         if unsafe { bind(fd, (&raw as *const SockAddrStorage).cast::<c_void>(), len) } != 0 {
             return Err(errno());
         }
-        if unsafe { listen(fd, 4096) } != 0 {
+        if unsafe { listen(fd, 16384) } != 0 {
             return Err(errno());
         }
         Ok(())
@@ -627,8 +646,7 @@ pub fn create_tproxy_udp_socket(
             setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
             setsockopt_i32(fd, SOL_IP, IP_RECVORIGDSTADDR, 1)?;
         }
-        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_RCVBUF, buf_size as i32);
-        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_SNDBUF, buf_size as i32);
+        tune_udp_buffers(fd, buf_size);
         let (raw, len) = to_raw_sockaddr(addr);
         if unsafe { bind(fd, (&raw as *const SockAddrStorage).cast::<c_void>(), len) } != 0 {
             return Err(errno());
@@ -794,10 +812,7 @@ pub fn create_udp_socket(v6: bool, buf_size: usize) -> Result<i32, i32> {
     if fd < 0 {
         return Err(errno());
     }
-    if buf_size > 0 {
-        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_RCVBUF, buf_size as i32);
-        let _ = setsockopt_i32(fd, SOL_SOCKET, SO_SNDBUF, buf_size as i32);
-    }
+    tune_udp_buffers(fd, buf_size);
     Ok(fd)
 }
 
@@ -817,6 +832,7 @@ pub fn create_transparent_udp_reply_socket(spoof_src: SocketAddr) -> Result<i32,
         } else {
             setsockopt_i32(fd, SOL_IP, IP_TRANSPARENT, 1)?;
         }
+        tune_udp_buffers(fd, 4 * 1024 * 1024);
         let (raw, len) = to_raw_sockaddr(spoof_src);
         if unsafe { bind(fd, (&raw as *const SockAddrStorage).cast::<c_void>(), len) } != 0 {
             return Err(errno());
@@ -886,5 +902,14 @@ mod tests {
         assert!(std::mem::align_of::<SockAddrStorage>() >= 8);
         assert_eq!(size_of::<MsgHdr>(), 56);
         assert_eq!(size_of::<CMsgHdr>(), 16);
+    }
+
+    #[test]
+    fn udp_socket_4mb_buffer_tuning_succeeds() {
+        let fd = create_udp_socket(false, 4 * 1024 * 1024).expect("create_udp_socket 4MB");
+        let rcv = getsockopt_i32(fd, SOL_SOCKET, SO_RCVBUF).unwrap_or(0);
+        let snd = getsockopt_i32(fd, SOL_SOCKET, SO_SNDBUF).unwrap_or(0);
+        close_fd(fd);
+        assert!(rcv >= 212_992 && snd >= 212_992);
     }
 }

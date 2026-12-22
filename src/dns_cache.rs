@@ -79,6 +79,16 @@ impl SharedDnsCache {
         })
     }
 
+    pub fn new_minimal() -> Arc<Self> {
+        Arc::new(Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            total_entries: AtomicUsize::new(0),
+            outbound_pub: Mutex::new(VecDeque::new()),
+            hot443: std::array::from_fn(|_| AtomicU64::new(0)),
+            prewarm_hints: Mutex::new(VecDeque::new()),
+        })
+    }
+
     #[inline]
     fn hot443_slot(ip: Ipv4Addr) -> (usize, u32) {
         let u = u32::from(ip);
@@ -341,11 +351,7 @@ impl SharedDnsCache {
         publish_to_sync: bool,
     ) {
         let sidx = Self::shard_idx(&key);
-        let grace = if storm_mode {
-            STORM_STALE_GRACE_SEC
-        } else {
-            NORMAL_STALE_GRACE_SEC
-        };
+        let grace = swr_grace_sec(effective_ttl, storm_mode);
         let fresh_until = now_sec.saturating_add(effective_ttl as u64);
         let stale_until = fresh_until.saturating_add(grace);
 
@@ -411,13 +417,9 @@ impl SharedDnsCache {
         arr[..cnt].copy_from_slice(&ips[..cnt]);
 
         let sidx = Self::shard_idx(&key);
-        let grace = if storm_mode {
-            STORM_STALE_GRACE_SEC
-        } else {
-            NORMAL_STALE_GRACE_SEC
-        };
-        let eff_ttl = ttl.clamp(30, 600) as u64;
-        let fresh_until = now_sec.saturating_add(eff_ttl);
+        let eff_ttl = ttl.clamp(30, 600);
+        let grace = swr_grace_sec(eff_ttl, storm_mode);
+        let fresh_until = now_sec.saturating_add(eff_ttl as u64);
         let stale_until = fresh_until.saturating_add(grace);
 
         if let Ok(mut guard) = self.shards[sidx].write() {
@@ -637,6 +639,19 @@ pub fn build_dns_nodata_soa_reply(query: &[u8], q_end: usize, ttl: u32, out: &mu
     Some(off)
 }
 
+/// Short-TTL dynamic CDN records (`<= 90s`, such as Instagram/Meta `scontent-*` & `api.instagram.com`)
+/// rotate regional video POP IPs frequently and MUST NOT be served stale for 1-4 hours!
+#[inline]
+fn swr_grace_sec(effective_ttl: u32, storm_mode: bool) -> u64 {
+    if effective_ttl <= 90 {
+        if storm_mode { 300 } else { 90 }
+    } else if storm_mode {
+        STORM_STALE_GRACE_SEC
+    } else {
+        NORMAL_STALE_GRACE_SEC
+    }
+}
+
 struct FnvHasher(u64);
 impl Hasher for FnvHasher {
     #[inline]
@@ -703,6 +718,9 @@ mod tests {
             }
             _ => panic!("expected stale SWR hit"),
         }
+
+        // Beyond 60s fresh + 90s short-CDN stale grace (t=1160 >= 1150), 60s Meta CDN IP expires cleanly!
+        assert!(cache.lookup_into(&key, &q, 0x1234, q.len(), 1160, &mut out).is_none());
 
         // Verify lock-free Hot443Tracker only emits Pre-Warm hint after >=2 real TCP:443 hits!
         let hot_ip = Ipv4Addr::new(157, 240, 20, 174);

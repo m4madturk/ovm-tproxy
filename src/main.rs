@@ -47,7 +47,7 @@ fn print_usage() {
             " — Swiss-Watch Hardened Symbiotic Dual-Core Rust TPROXY Engine (OpenVPN DCO Burst-Paced 128KB/1MB RAM Cushion + Anti-Poison DNS + Standby Retry + OctoLink v1 + OctoSync 131K Hive-Mind DNS)"
         ),
         "Usage:",
-        "  ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--client-notsent-lowat BYTES] [--client-cc ALGO] [--client-maxseg BYTES] [--no-client-quickack] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--no-octolink] [--metrics 127.0.0.1:9090]",
+        "  ovm-tproxy run -c <config.json> [--workers N] [--mode auto|splice|copy] [--telemetry-only] [--client-notsent-lowat BYTES] [--client-cc ALGO] [--client-maxseg BYTES] [--no-client-quickack] [--no-pipeline] [--no-dns-cache] [--no-dns-mux] [--no-octolink] [--metrics 127.0.0.1:9090]",
         "  ovm-tproxy check -c <config.json>",
         "  ovm-tproxy selftest -c <config.json>",
         "  ovm-tproxy version"
@@ -65,6 +65,7 @@ fn main() {
     let mut disable_dns_cache = false;
     let mut disable_dns_mux = false;
     let mut disable_octolink = false;
+    let mut force_telemetry_only = false;
     let mut client_lowat_override: Option<u32> = None;
     let mut client_cc_override: Option<String> = None;
     let mut client_maxseg_override: Option<u32> = None;
@@ -115,6 +116,7 @@ fn main() {
             "--no-dns-cache" => disable_dns_cache = true,
             "--no-dns-mux" => disable_dns_mux = true,
             "--no-octolink" => disable_octolink = true,
+            "--telemetry-only" => force_telemetry_only = true,
             "--no-client-quickack" => disable_client_quickack = true,
             "--client-notsent-lowat" => {
                 i += 1;
@@ -190,6 +192,11 @@ fn main() {
     if disable_octolink {
         cfg.octolink_enabled = false;
     }
+    if force_telemetry_only {
+        cfg.telemetry_only = true;
+        cfg.dns_cache = false;
+        cfg.dns_mux = false;
+    }
     if disable_client_quickack {
         cfg.client_quickack = false;
     }
@@ -249,8 +256,12 @@ fn main() {
     sys::install_signal_handler(sys::SIGTERM, handle_term_signal);
 
     let cfg = Arc::new(cfg);
-    let metrics = Metrics::new(cfg.workers);
-    let dns_cache = dns_cache::SharedDnsCache::new();
+    let metrics = Metrics::new(if cfg.telemetry_only { 1 } else { cfg.workers });
+    let dns_cache = if cfg.telemetry_only || !cfg.dns_cache {
+        dns_cache::SharedDnsCache::new_minimal()
+    } else {
+        dns_cache::SharedDnsCache::new()
+    };
     let sync_state = octosync::SyncState::new();
     let retry_det = octolink::RetryDetector::new();
     let vip_valve = vip_valve::VipValve::new();
@@ -274,16 +285,41 @@ fn main() {
         metrics::spawn_http_server(maddr, Arc::clone(&metrics), Arc::clone(&shutdown));
     }
 
+    let mut sync_handle = None;
     if cfg.octolink_enabled {
         if let Some(ref up) = cfg.upstream {
-            octosync::spawn_octosync_agent(
+            sync_handle = octosync::spawn_octosync_agent(
                 up.clone(),
+                cfg.telemetry_only,
                 Arc::clone(&dns_cache),
                 Arc::clone(&sync_state),
                 Arc::clone(&metrics),
                 Arc::clone(&shutdown),
             );
         }
+    }
+
+    if cfg.telemetry_only {
+        eprintln!(
+            concat!(
+                "[ovm-tproxy] starting ",
+                env!("CARGO_PKG_VERSION"),
+                " | TELEMETRY-ONLY MODE (0 TPROXY workers, 0 DNS cache RAM, 0 standby sockets) | upstream={}"
+            ),
+            cfg.upstream
+                .as_ref()
+                .map(|u| format!("octosync://{}", u.addr))
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        if let Some(sh) = sync_handle {
+            let _ = sh.join();
+        } else {
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        eprintln!("[ovm-tproxy] shutdown complete");
+        return;
     }
 
     eprintln!(

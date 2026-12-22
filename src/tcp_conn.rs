@@ -2316,7 +2316,7 @@ mod tests {
         let chunk = vec![0xABu8; 300 * 1024]; // > 256 KB pushes flow straight to Stage 2
         let mut sink = vec![0u8; 512 * 1024];
 
-        // 1. Flow #0 starts alone -> reaches Stage 2 solo -> gets FULL 256 KB kernel TCP_NOTSENT_LOWAT & Fair BestEffort prio 0!
+        // 1. Flow #0 starts alone -> reaches Stage 2 solo -> gets FULL 384 KB kernel TCP_NOTSENT_LOWAT & Fair BestEffort prio 0!
         flows[0].1.write_all(&chunk).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let _ = flows[0].0.on_event(
@@ -2336,14 +2336,14 @@ mod tests {
         assert_eq!(flows[0].0.vip_stage, 2);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            256 * 1024
+            384 * 1024
         );
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::SOL_SOCKET, sys::SO_PRIORITY).unwrap(),
             sys::TC_PRIO_BESTEFFORT
         );
 
-        // 2. Flows #1, #2, #3 join concurrently (4 active streams -> 512KB / 4 = 128 KB each!)
+        // 2. Flows #1, #2, #3 join concurrently (4 active streams -> 768KB / 4 = 192 KB each!)
         for idx in 1..4 {
             flows[idx].1.write_all(&chunk).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(3));
@@ -2365,10 +2365,10 @@ mod tests {
         assert_eq!(vip_valve.snapshot(vip), (4, 4));
         assert_eq!(
             sys::getsockopt_i32(flows[3].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            128 * 1024
+            192 * 1024
         );
 
-        // Flow #0 transfers another 160 KB -> hits 128 KB re-check milestone and adjusts 256 KB -> 128 KB!
+        // Flow #0 transfers another 160 KB -> hits 128 KB re-check milestone and adjusts 384 KB -> 192 KB!
         flows[0].1.write_all(&vec![0xCDu8; 160 * 1024]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let _ = flows[0].0.on_event(
@@ -2387,7 +2387,7 @@ mod tests {
         let _ = flows[0].2.read(&mut sink);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            128 * 1024
+            192 * 1024
         );
         assert!(metrics.vip_multi_throttles.load() >= 1);
 
@@ -2397,7 +2397,7 @@ mod tests {
         }
         assert_eq!(vip_valve.snapshot(vip), (1, 1));
 
-        // Flow #0 remains active -> immediately recovers FULL 256 KB despite 3 open idle keep-alive sockets!
+        // Flow #0 remains active -> immediately recovers FULL 384 KB despite 3 open idle keep-alive sockets!
         flows[0].1.write_all(&vec![0xEFu8; 160 * 1024]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let _ = flows[0].0.on_event(
@@ -2416,7 +2416,7 @@ mod tests {
         let _ = flows[0].2.read(&mut sink);
         assert_eq!(
             sys::getsockopt_i32(flows[0].0.client_fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT).unwrap(),
-            256 * 1024
+            384 * 1024
         );
 
         // 4. Close all 4 flows -> zero leak!

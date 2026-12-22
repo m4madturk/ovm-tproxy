@@ -22,6 +22,7 @@ pub const PROTO_VER: u8 = 0x01;
 
 pub const OL_FLAG_HAS_AUTH: u8 = 0x01;
 pub const OL_FLAG_STANDBY: u8 = 0x02;
+pub const OS_FLAG_TELEMETRY_ONLY: u8 = 0x04;
 
 pub const OL_REQ_RETRY_BOOST: u8 = 0x01;
 pub const OL_REQ_UDP_SHIELD: u8 = 0x02;
@@ -56,11 +57,14 @@ pub enum TrafficDna {
 }
 
 /// Classify a new TPROXY TCP connection's Traffic DNA at birth (zero allocations, nanoseconds).
+/// Note: Ookla Speedtest native & CLI clients run multi-stream TCP transfers on `:8080` and `:5060`;
+/// tagging them `Bulk` stripes all streams across clean low-loss Hub GRE bridges from byte 0!
 #[inline]
 pub fn classify_tcp_dna(dst: SocketAddr) -> TrafficDna {
     match dst.port() {
-        53 | 22 | 5222 | 5228 | 3074 | 3478..=3497 | 5060 | 5061 | 1935 => TrafficDna::Realtime,
-        80 | 443 | 8080 | 8443 => TrafficDna::Interactive,
+        53 | 22 | 5222 | 5228 | 3074 | 3478..=3497 | 5061 | 1935 => TrafficDna::Realtime,
+        8080 | 5060 => TrafficDna::Bulk,
+        80 | 443 | 8443 => TrafficDna::Interactive,
         _ => TrafficDna::Auto,
     }
 }
@@ -203,13 +207,17 @@ pub fn parse_ol_udp_reply(buf: &[u8], fallback_ip: IpAddr) -> Result<SocketAddr,
 }
 
 /// Encode an OctoSync v1 Hello frame `[b'O', b'S', ver=1, flags, (auth?), u8 name_len, name]`.
-pub fn encode_os_hello(up: &Socks5Upstream, edge_name: &str, out: &mut Vec<u8>) {
+pub fn encode_os_hello(up: &Socks5Upstream, edge_name: &str, telemetry_only: bool, out: &mut Vec<u8>) {
     let has_auth = up.username.is_some();
+    let mut flags = if has_auth { OL_FLAG_HAS_AUTH } else { 0 };
+    if telemetry_only {
+        flags |= OS_FLAG_TELEMETRY_ONLY;
+    }
     out.clear();
     out.push(MAGIC_0);
     out.push(MAGIC_SYNC_1);
     out.push(PROTO_VER);
-    out.push(if has_auth { OL_FLAG_HAS_AUTH } else { 0 });
+    out.push(flags);
     if has_auth {
         let u = up.username.as_deref().unwrap_or("").as_bytes();
         let p = up.password.as_deref().unwrap_or("").as_bytes();
@@ -602,7 +610,10 @@ mod tests {
     fn dna_classification_and_codec() {
         assert_eq!(classify_tcp_dna("1.1.1.1:443".parse().unwrap()), TrafficDna::Interactive);
         assert_eq!(classify_tcp_dna("1.1.1.1:22".parse().unwrap()), TrafficDna::Realtime);
+        assert_eq!(classify_tcp_dna("1.1.1.1:8080".parse().unwrap()), TrafficDna::Bulk);
+        assert_eq!(classify_tcp_dna("1.1.1.1:5060".parse().unwrap()), TrafficDna::Bulk);
         assert_eq!(classify_udp_dna("8.8.8.8:3478".parse().unwrap(), 80), (TrafficDna::Realtime, OL_REQ_UDP_SHIELD));
+        assert_eq!(classify_udp_dna("8.8.8.8:5060".parse().unwrap(), 180), (TrafficDna::Realtime, OL_REQ_UDP_SHIELD));
 
         let mut buf = [0u8; 32];
         let n = encode_ol_request(

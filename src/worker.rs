@@ -30,8 +30,8 @@ const KIND_STANDBY: u8 = 8;
 const TCP_ET_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
 const MAX_EVENTS: usize = 256;
-const ACCEPT_BURST: usize = 128;
-const UDP_BURST: usize = 64;
+const ACCEPT_BURST: usize = 256;
+const UDP_BURST: usize = 256;
 const SWEEP_INTERVAL_SEC: u64 = 5;
 
 #[inline]
@@ -558,6 +558,7 @@ fn handle_new_tcp(
         match dna_lane {
             TrafficDna::Realtime => metrics.dna_realtime.inc(1),
             TrafficDna::Interactive => metrics.dna_interactive.inc(1),
+            TrafficDna::Bulk => metrics.dna_bulk.inc(1),
             _ => {}
         }
     }

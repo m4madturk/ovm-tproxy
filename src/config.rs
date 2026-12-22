@@ -40,6 +40,7 @@ pub struct EngineConfig {
     pub dns_mux: bool,
     pub dns_cache: bool,
     pub octolink_enabled: bool,
+    pub telemetry_only: bool,
     pub client_notsent_lowat: u32,
     pub client_quickack: bool,
     pub client_cc: Option<String>,
@@ -191,6 +192,11 @@ impl EngineConfig {
             .map(|n| n.get())
             .unwrap_or(4);
 
+        let telemetry_only = root
+            .get("telemetry_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         Ok(EngineConfig {
             listen_addr: SocketAddr::new(listen_ip, listen_port),
             udp_timeout_sec: udp_timeout_sec.max(5),
@@ -203,16 +209,17 @@ impl EngineConfig {
             metrics_addr,
             workers: cpus,
             pipe_size: 512 * 1024,
-            udp_buf_size: 2 * 1024 * 1024,
+            udp_buf_size: 4 * 1024 * 1024,
             relay_mode: RelayMode::Auto,
             socks5_pipeline: true,
-            dns_mux: true,
-            dns_cache: true,
+            dns_mux: !telemetry_only,
+            dns_cache: !telemetry_only,
             octolink_enabled: true,
+            telemetry_only,
             client_notsent_lowat: 65536,
             client_quickack: true,
             client_cc: None,
-            client_maxseg: 0,
+            client_maxseg: 1200,
         })
     }
 }
@@ -299,6 +306,7 @@ mod tests {
         let cfg = EngineConfig::from_singbox_str(cfg_str).unwrap();
         assert_eq!(cfg.listen_addr.port(), 12345);
         assert_eq!(cfg.udp_timeout_sec, 60);
+        assert_eq!(cfg.udp_buf_size, 4 * 1024 * 1024);
         assert!(cfg.bypass_private_ip);
         assert!(cfg.reject_udp_443);
         let up = cfg.upstream.unwrap();
